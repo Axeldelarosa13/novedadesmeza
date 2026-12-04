@@ -33,7 +33,7 @@
  }
  const document={
   readyState:'loading',title:'',documentElement:{dataset:{theme:'light'}},
-  body:{style:{},classList:{toggle(){return false;}}},
+  body:{style:{},dataset:{},classList:{toggle(){return false;}}},
   addEventListener(){},createElement:element,
   querySelector(selector){
    if(!elements.has(selector))elements.set(selector,element());
@@ -41,7 +41,9 @@
   },
   querySelectorAll(){return []}
  };
+ let mobile=false;
  const window={
+  matchMedia:()=>({matches:mobile}),
   MezaFirebase:{isAuthenticated:true,pinConfigured:false,locationSharing:false},
   scrollTo(){},addEventListener(){},location:{href:'https://example.invalid/'}
  };
@@ -97,15 +99,28 @@
   meta:{version:5,created:Date.now(),brand:{name:'Novedades Meza',tag:'CONTROL 360',
    tagline:'Cobranza',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}});
  qa.setState({view:'clients',roleMode:'admin',activeCollectorId:'edgar-test',
-  clientFilter:'all',searchClient:'',clientCollectorSearch:'all',clientVisibleCount:80});
+  clientFilter:'all',searchClient:'',clientCollectorSearch:'all',clientPage:0});
  const startedAt=Date.now();
  qa.render();
  const renderMs=Date.now()-startedAt;
  assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,80,'La página inicial debe mostrar 80 clientes.');
- assert.match(elements.get('#clientsPagination').innerHTML,/Mostrando 80 de 515 clientes/,'La paginación debe indicar el total.');
- qa.setState({clientVisibleCount:160});
+ assert.match(elements.get('#clientsPagination').innerHTML,/1–80 de 515 clientes/,'La paginación debe indicar el total.');
+ qa.setState({clientPage:1});
  qa.render();
- assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,160,'Mostrar más debe cargar 160 clientes.');
+ assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,80,'La segunda página debe conservar el límite de 80 clientes.');
+ assert.match(elements.get('#clientsPagination').innerHTML,/81–160 de 515 clientes/,'La segunda página debe mostrar el rango correcto.');
+ assert.ok(elements.get('#clientsRows').innerHTML.includes('TEST-81'),'La segunda página debe incluir el siguiente cliente.');
+ mobile=true;
+ qa.setState({clientPage:0});
+ qa.render();
+ assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,24,'En móvil deben mostrarse 24 clientes.');
+ assert.match(elements.get('#clientsPagination').innerHTML,/1–24 de 515 clientes/,'La paginación móvil debe indicar el total.');
+ assert.match(elements.get('#clientsRows').innerHTML,/data-label="Saldo"/,'Las tarjetas deben mostrar etiquetas en móvil.');
+ qa.setState({clientPage:21});qa.render();
+ assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,11,'La última página debe conservar los clientes restantes.');
+ assert.match(elements.get('#clientsPagination').innerHTML,/505–515 de 515 clientes/,'Debe ser posible acceder a toda la cartera.');
+ assert.ok(html.includes('id="mobilePageTitle"')&&html.includes('data-action="mobile-menu"')&&html.includes('id="mobileConnectionStatus"'),'Navegación y conexión móvil ausentes.');
+ assert.ok(html.includes('id="mobileNav" aria-label="Navegación rápida" hidden'),'El menú móvil debe estar oculto antes de autenticar.');
  const firstId=manyClients[0].id;
  const previousPaid=qa.paid(firstId);
  const originalTxCount=qa.allTx().length;
@@ -138,7 +153,7 @@
    addEventListener(){},appendChild(){},scrollIntoView(){},select(){},getBoundingClientRect(){return {width:900,height:600,top:0,left:0};}
   };
  }
- const document={readyState:'complete',title:'',documentElement:{dataset:{theme:'light'}},body:{style:{},classList:makeElement().classList},
+ const document={readyState:'complete',title:'',documentElement:{dataset:{theme:'light'}},body:{style:{},dataset:{},classList:makeElement().classList},
   addEventListener(name,fn){(handlers[name]??=[]).push(fn);},createElement:makeElement,
   querySelector(q){if(!elements.has(q))elements.set(q,makeElement());return elements.get(q);},querySelectorAll(){return [];}};
  const localStorage={getItem(){return 'light';},setItem(){}};
@@ -155,5 +170,7 @@
  click({target:clientsButton});
  assert.equal(window.__interactionQA.getView(),'clients','El click de navegación no abrió Clientes.');
  assert.equal(elements.get('#breadCurrent').textContent,'Clientes y cartera','La vista no se actualizó después del click.');
+ assert.equal(elements.get('#mobilePageTitle').textContent,'Clientes y cartera','El encabezado móvil no se actualizó.');
+ const moreButton={dataset:{action:'mobile-menu'},closest(selector){return selector==='[data-action]'?this:null;}};click({target:moreButton});assert.ok(elements.get('#sidebar').classList.contains('open'),'El botón Más debe abrir todas las secciones.');
  console.log('CONTROL360_CLICK_INTERACTION_TESTS_PASSED');
 })();
