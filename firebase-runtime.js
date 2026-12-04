@@ -1,0 +1,435 @@
+import { firebaseConfig } from './firebase-config.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getDatabase, ref, get, set, update, onValue, runTransaction } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js';
+
+const PROJECT='novedades-meza-control-360';
+const DB_URL='https://novedades-meza-control-360-default-rtdb.firebaseio.com';
+const ROOT='sistema_cobranza';
+const EDGAR_UID='iJGgbTijlJbBDdkJ6Z9CaMpcIUu2';
+const EDGAR_EMAIL='edgarmeza@admin.com';
+const RAMON_UID='8Bk0nmSvjndRI4bCzE52Ym0FGlD2';
+const RAMON_EMAIL='ramonlopez@grupomeza.com';
+const $=s=>document.querySelector(s);
+const clone=x=>JSON.parse(JSON.stringify(x));
+const esc=x=>String(x??'');
+const isoDate=x=>{
+  if(!x)return new Date().toISOString().slice(0,10);
+  const s=String(x);return /^\d{4}-\d{2}-\d{2}$/.test(s)?s:new Date(s).toISOString().slice(0,10);
+};
+const atDate=x=>{
+  if(!x)return new Date().toISOString();
+  const s=String(x);return /^\d{4}-\d{2}-\d{2}$/.test(s)?`${s}T12:00:00.000Z`:new Date(s).toISOString();
+};
+const safeNum=x=>Number.isFinite(Number(x))?Number(x):0;
+const hashColor=str=>{let h=0;for(const ch of String(str))h=(h*31+ch.charCodeAt(0))>>>0;const palette=['#b98758','#648f8a','#8c82b5','#8b9a69','#b66c5d'];return palette[h%palette.length];};
+const configReady=!!(firebaseConfig?.apiKey&&!String(firebaseConfig.apiKey).startsWith('PEGA_')&&firebaseConfig.projectId===PROJECT&&firebaseConfig.authDomain==='novedades-meza-control-360.firebaseapp.com'&&firebaseConfig.databaseURL===DB_URL&&firebaseConfig.appId&&!String(firebaseConfig.appId).startsWith('PEGA_'));
+let app=null,auth=null,db=null,currentUser=null,currentRole=null,ownerUid=EDGAR_UID;
+let isAuthenticated=false,pinConfigured=false,locationSharing=false,locationWatch=null,authFailureMessage='';
+let baseline=null,saveChain=Promise.resolve(),unsubs=[],activeClientUnsubs=[],localWriteInProgress=0;
+const rootRef=path=>ref(db,`${ROOT}/${path}`);
+const setGate=(msg)=>{window.MezaApp?.setGateVisible(true);window.MezaApp?.setGateMessage(msg);};
+const status=(label,ok=true)=>window.MezaApp?.setConnection(label,ok);
+const toast=(msg,type='success')=>window.MezaApp?.notify(msg,type);
+
+function normalizeMovements(raw){
+  if(Array.isArray(raw))return raw;
+  if(raw&&typeof raw==='object')return Object.keys(raw).sort((a,b)=>Number(a)-Number(b)).map(k=>raw[k]);
+  return [];
+}
+function mapUser(uid,user,claims){
+  const p=user?.profile||{},loc=user?.location||{};
+  const active=p.accessStatus==='active'&&p.accountDeleted!==true;
+  const role=claims?.[uid]|| (uid===EDGAR_UID?'admin':'collector');
+  const updated=loc.updatedAt?new Date(loc.updatedAt).getTime():0;
+  const age=updated?Math.max(0,Math.floor((Date.now()-updated)/60000)):999999;
+  const sharing=loc.sharing===true;
+  const gps=sharing&&age<=2?'live':sharing?'stale':'offline';
+  const hasLocation=Number.isFinite(Number(loc.lat))&&Number.isFinite(Number(loc.lng));
+  return {id:uid,name:p.nombre||p.nombreCobrador||p.email||uid,email:p.email||'',role:p.puesto||p.roleLabel||(role==='admin'?'Administrador':'Cobrador de ruta'),phone:p.telefono||p.telefonoCobrador||'—',access:active?'active':'paused',gps,lat:hasLocation?Number(loc.lat):null,lng:hasLocation?Number(loc.lng):null,hasLocation,zone:loc.zone||loc.address||(hasLocation?`${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)}`:'Sin ubicación registrada'),lastSeenMin:age,color:hashColor(uid),route:p.route||p.ruta||'Sin ruta asignada',shift:p.shift||p.horario||'Sin horario',uid,locationSharing:sharing};
+}
+function movementType(m){
+  const amount=safeNum(m?.monto);
+  if(amount>0)return 'charge';
+  if(String(m?.concepto||'').toLowerCase().includes('enganche'))return 'initial';
+  return 'payment';
+}
+function newMovementEntries(raw){
+  if(Array.isArray(raw))return raw.map((m,index)=>({key:String(index),movement:m}));
+  if(raw&&typeof raw==='object')return Object.entries(raw).map(([key,movement])=>({key,movement}));
+  return [];
+}
+function allClientMovementEntries(c){
+  const legacy=normalizeMovements(c.movimientos).map((movement,index)=>({movement,source:'legacy',key:String(index),index}));
+  const added=newMovementEntries(c.movimientosNuevos).map(({key,movement})=>({movement,source:'new',key,index:null}));
+  return [...legacy,...added];
+}
+function mapClient(ownerUid,clientId,c,usersByUid){
+  const movements=allClientMovementEntries(c);
+  const total=movements.reduce((sum,item)=>sum+Math.max(0,safeNum(item.movement?.monto)),0);
+  const assigned=c.currentAssignedCollectorUid||c.assignedCollectorUid||ownerUid;
+  return {
+    id:clientId,ownerUid,folio:String(c.folio??''),name:c.nombre||'',item:c.producto||'',total:Math.round(total*100)/100,
+    down:safeNum(c.enganche),weekly:safeNum(c.abonoSemanal),collectorId:assigned,archived:c.archivada===true,deleted:c.deleted===true,
+    address:c.direccion||'',phone:c.telefono||'',notes:c.notas||'',createdAt:c.createdAt||'',portfolioTag:c.adminPortfolioTag||'',portfolioTagLabel:c.adminPortfolioTagLabel||'',
+    sourceTransferredTo:c.transferredTo||'',rawCosto:safeNum(c.costo),
+    movementCount:movements.length
+  };
+}
+function mapTransactions(ownerUid,clientId,c,collectorByEmail){
+  return allClientMovementEntries(c).map(({movement:m,source,key,index})=>{
+    const rawAmount=safeNum(m?.monto),type=movementType(m),legacyCollector=String(m?.cobrador||''),email=m?.cobradorEmail||(legacyCollector.includes('@')?legacyCollector:'');
+    const collectorId=email? (email.toLowerCase()===RAMON_EMAIL.toLowerCase()?EDGAR_UID:(collectorByEmail[email.toLowerCase()]||'')) : '';
+    const id=m?.control360Id||(source==='legacy'?`legacy_${clientId}_${index}`:`new_${clientId}_${key}`);
+    return {id,clientId,ownerUid,collectorId,type,amount:Math.abs(rawAmount),method:m?.metodoPago||m?.metodo||'efectivo',at:atDate(m?.fecha||m?.createdAt),note:m?.concepto||'',folioRecibo:m?.folioRecibo||'',legacyIndex:index,ledgerSource:source,eventKey:source==='new'?key:null,rawMovement:m};
+  });
+}
+function mapActivity(users){
+  const out=[];
+  for(const [uid,u] of Object.entries(users||{})){
+    if(uid===RAMON_UID)continue;
+    const activity=u?.activity||{};
+    for(const [id,a] of Object.entries(activity))out.push({id,collectorId:a.collectorId||uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null,actorUid:a.actorUid||uid});
+  }
+  return out.sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+}
+function mapTasks(users){
+  const out=[];
+  for(const [uid,u] of Object.entries(users||{})){if(uid===RAMON_UID)continue;for(const [id,t] of Object.entries(u?.tasks||{}))out.push({id,collectorId:t.collectorId||uid,clientId:t.clientId||'',title:t.title||'Actividad',due:t.due||new Date().toISOString().slice(0,10),time:t.time||'09:00',priority:t.priority||'media',status:t.status||'pending',type:t.type||'seguimiento',note:t.note||'',sourceCollectorLabel:t.sourceCollectorLabel||'',createdAt:t.createdAt||new Date().toISOString(),completedAt:t.completedAt||''});}
+  return out;
+}
+function buildData(users,role,uid){
+  // Admin sees active and suspended employee profiles so suspended users can be reactivated.
+  // Suspended users remain unable to authenticate because the profile status is checked on every session.
+  const visibleUsers=Object.entries(users||{}).filter(([id,u])=>id!==RAMON_UID&&!!u?.profile&&u?.profile?.accountDeleted!==true);
+  const claims={};visibleUsers.forEach(([id])=>claims[id]=id===EDGAR_UID?'admin':'collector');
+  const collectors=visibleUsers.map(([id,u])=>mapUser(id,u,claims));
+  const collectorByEmail={};collectors.forEach(c=>collectorByEmail[c.email.toLowerCase()]=c.id);
+  const clients=[],tx=[];
+  if(role==='admin'){
+    for(const [owner,u] of Object.entries(users||{})){
+      for(const [cid,c] of Object.entries(u?.clientes||{})){
+        clients.push(mapClient(owner,cid,c,users));
+        tx.push(...mapTransactions(owner,cid,c,collectorByEmail));
+      }
+    }
+  }
+  const tasks=mapTasks(users);
+  const audit=mapActivity(users);
+  return {collectors,clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit,tasks,meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}};
+}
+async function loadAdminData(){
+  const snap=await get(rootRef('users'));
+  const users=snap.val()||{};
+  const result=buildData(users,'admin',currentUser.uid);
+  const brandSnap=await get(rootRef('publicConfig/brand'));if(brandSnap.exists())result.meta.brand={...result.meta.brand,...brandSnap.val()};
+  const settings=users[EDGAR_UID]?.settings||{};
+  pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);
+  result.meta.security.pinConfigured=pinConfigured;
+  return result;
+}
+async function loadCollectorData(uid){
+  const [profileSnap,locationSnap,indexSnap]=await Promise.all([
+    get(rootRef(`users/${uid}/profile`)),get(rootRef(`users/${uid}/location`)),get(rootRef(`users/${uid}/assignedClients`))
+  ]);
+  const profile=profileSnap.val()||{},location=locationSnap.val()||{},index=indexSnap.val()||{};
+  const collector=mapUser(uid,{profile,location},{[uid]:'collector'});
+  const clients=[],tx=[];
+  const refs=Object.entries(index);
+  for(let i=0;i<refs.length;i+=20){
+    const batch=await Promise.all(refs.slice(i,i+20).map(async([cid,ownerValue])=>{
+      const owner=typeof ownerValue==='string'?ownerValue:(ownerValue?.ownerUid||EDGAR_UID);
+      const snap=await get(rootRef(`users/${owner}/clientes/${cid}`));
+      return snap.exists()?{owner,cid,val:snap.val()}:null;
+    }));
+    for(const item of batch.filter(Boolean)){
+      clients.push(mapClient(item.owner,item.cid,item.val,{}));
+      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[RAMON_EMAIL]:RAMON_UID,[EDGAR_EMAIL]:EDGAR_UID}));
+    }
+  }
+  const [taskSnap,activitySnap,brandSnap]=await Promise.all([get(rootRef(`users/${uid}/tasks`)),get(rootRef(`users/${uid}/activity`)),get(rootRef('publicConfig/brand'))]);
+  const result={collectors:[collector],clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit:Object.entries(activitySnap.val()||{}).map(([id,a])=>({id,collectorId:uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null})),tasks:Object.entries(taskSnap.val()||{}).map(([id,t])=>({id,collectorId:uid,...t})),meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador',...(brandSnap.val()||{})},security:{pinConfigured:false}}};
+  return result;
+}
+async function refreshPinStatus(){
+  if(currentRole!=='admin'){pinConfigured=false;return;}
+  const snap=await get(rootRef(`users/${EDGAR_UID}/settings`));
+  const s=snap.val()||{};pinConfigured=!!(s.securityPinSalt&&s.securityPinHash);
+  window.MezaFirebase.pinConfigured=pinConfigured;
+  window.MezaApp?.setPinConfigured(pinConfigured);
+}
+async function activateUser(user){
+  currentUser=user;
+  if(user.uid===RAMON_UID)throw new Error('Esta cuenta fue deshabilitada. Toda la cartera y operación quedó consolidada bajo Edgar.');
+  const token=await getIdTokenResult(user,true);
+  const role=token.claims?.role;
+  if(!['admin','collector'].includes(role))throw new Error('Tu cuenta todavía no tiene un rol autorizado. El administrador debe ejecutar el configurador de cuentas.');
+  currentRole=role;
+  const uid=user.uid;
+  const profileSnap=await get(rootRef(`users/${uid}/profile`));
+  const profile=profileSnap.val()||{};
+  if(profile.accessStatus!=='active'||profile.accountDeleted===true)throw new Error('Tu acceso está suspendido o no está habilitado. Contacta al administrador.');
+  if(role==='admin'&&uid!==EDGAR_UID)throw new Error('El rol administrador no corresponde al UID principal configurado.');
+  if(role==='collector'&&uid===EDGAR_UID)throw new Error('El UID principal debe usar el rol administrador.');
+  const remote=role==='admin'?await loadAdminData():await loadCollectorData(uid);
+  isAuthenticated=true;ownerUid=role==='admin'?EDGAR_UID:uid;
+  locationSharing=!!remote.collectors.find(c=>c.id===uid)?.locationSharing;window.MezaFirebase.locationSharing=locationSharing;
+  window.MezaFirebase.isAuthenticated=true;window.MezaFirebase.role=role;window.MezaFirebase.uid=uid;window.MezaFirebase.ownerUid=ownerUid;window.MezaFirebase.pinConfigured=false;
+  await refreshPinStatus();
+  baseline=clone(remote);
+  window.MezaApp?.applyRemoteData(remote,role,uid);
+  window.MezaApp?.setGateVisible(false);
+  status('FIREBASE EN LÍNEA',true);
+  const logo=$('#brandLogo')?.src||'';if($('#firebaseLoginLogo')&&logo)$('#firebaseLoginLogo').src=logo;
+  subscribeRealtime();
+  if(role==='collector')window.MezaApp?.notify('Sesión de cobrador iniciada. Solo puedes consultar tu cartera y registrar cobros.','success');
+  else window.MezaApp?.notify('Sesión de administrador iniciada. Cartera histórica sincronizada.','success');
+}
+function subscribeRealtime(){
+  unsubs.forEach(fn=>{try{fn();}catch{}});unsubs=[];
+  activeClientUnsubs.forEach(fn=>{try{fn();}catch{}});activeClientUnsubs=[];
+  if(currentRole==='admin'){
+    const unsub=onValue(rootRef('users'),async snap=>{
+      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
+      const users=snap.val()||{};const fresh=buildData(users,'admin',currentUser.uid);const brandSnap=await get(rootRef('publicConfig/brand'));if(brandSnap.exists())fresh.meta.brand={...fresh.meta.brand,...brandSnap.val()};
+      const settings=users[EDGAR_UID]?.settings||{};pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);fresh.meta.security.pinConfigured=pinConfigured;
+      baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'admin',currentUser.uid);
+    },err=>toast('Error de sincronización en tiempo real: '+err.message,'error'));
+    unsubs.push(unsub);
+  }else{
+    const idxRef=rootRef(`users/${currentUser.uid}/assignedClients`);
+    const unsub=onValue(idxRef,async snap=>{
+      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
+      const fresh=await loadCollectorData(currentUser.uid);baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'collector',currentUser.uid);
+      await attachCollectorClientListeners(currentUser.uid);
+    },err=>toast('No se pudo actualizar tu cartera: '+err.message,'error'));
+    unsubs.push(unsub);
+  }
+}
+async function attachCollectorClientListeners(uid){
+  activeClientUnsubs.forEach(fn=>{try{fn();}catch{}});activeClientUnsubs=[];
+  const indexSnap=await get(rootRef(`users/${uid}/assignedClients`));const index=indexSnap.val()||{};
+  for(const [cid,ownerValue] of Object.entries(index)){
+    const owner=typeof ownerValue==='string'?ownerValue:(ownerValue?.ownerUid||EDGAR_UID);
+    const unsub=onValue(rootRef(`users/${owner}/clientes/${cid}`),async()=>{
+      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
+      const fresh=await loadCollectorData(uid);baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'collector',uid);
+    });
+    activeClientUnsubs.push(unsub);
+  }
+}
+function movementFromTx(tx,client){
+  const user=(window.MezaApp?.getData()?.collectors||[]).find(c=>c.id===tx.collectorId)||{};
+  const amount=safeNum(tx.amount)*(tx.type==='charge'?1:-1);
+  const date=isoDate(tx.at);
+  const concept=tx.note||(tx.type==='charge'?'Cargo de cartera':tx.type==='initial'?'Enganche inicial':'Abono semanal');
+  const suffix=String(tx.id||Date.now()).replace(/[^a-zA-Z0-9]/g,'').slice(-7).toUpperCase();
+  return {concepto:concept,fecha:date,monto:amount,metodoPago:tx.method||'efectivo',cobrador:user.name||currentUser.displayName||currentUser.email,cobradorNombre:user.name||currentUser.displayName||currentUser.email,cobradorEmail:user.email||currentUser.email,cobradorTelefono:user.phone||'',createdAt:new Date().toISOString(),folioRecibo:tx.type==='charge'?'':(tx.folioRecibo||`NM-${date.replace(/-/g,'')}-${String(client.folio||client.id).replace(/[^a-zA-Z0-9]/g,'').slice(-5)}-${suffix}`),control360Id:tx.id};
+}
+async function appendMovement(client,tx){
+  const owner=client.ownerUid||EDGAR_UID;
+  const m=movementFromTx(tx,client);
+  // Stable, Firebase-safe key plus an atomic create-only transaction prevents two devices
+  // from overwriting the same numeric array index or duplicating a payment on retry.
+  const eventKey=String(tx.id||'').replace(/[.#$\/\[\]]/g,'_').replace(/[^A-Za-z0-9_-]/g,'_').slice(0,120);
+  if(!eventKey)throw new Error('El movimiento no tiene un identificador válido.');
+  const dest=rootRef(`users/${owner}/clientes/${client.id}/movimientosNuevos/${eventKey}`);
+  const result=await runTransaction(dest,current=>current===null?m:undefined,{applyLocally:false});
+  if(result.committed)return;
+  const existing=result.snapshot.val();
+  if(existing?.control360Id===tx.id)return;
+  throw new Error('Conflicto: ya existe un movimiento con esa clave. No se sobrescribió ningún abono.');
+}
+function newClientNode(c,transactions){
+  const movements=transactions.map(t=>movementFromTx(t,c));
+  return {nombre:c.name,producto:c.item,costo:safeNum(c.total),enganche:safeNum(c.down),abonoSemanal:safeNum(c.weekly),direccion:c.address||'',telefono:c.phone||'',notas:c.notes||'',folio:c.folio||'',createdAt:c.createdAt||new Date().toISOString(),movimientos:movements,archivada:!!c.archived,deleted:!!c.deleted,currentAssignedCollectorUid:c.collectorId||EDGAR_UID,currentAssignedCollectorEmail:(window.MezaApp?.getData()?.collectors||[]).find(x=>x.id===(c.collectorId||EDGAR_UID))?.email||EDGAR_EMAIL,adminPortfolioOwnerUid:EDGAR_UID,...(c.portfolioTag==='RAMON'?{adminPortfolioTag:'RAMON',adminPortfolioTagLabel:'Cartera de Ramón'}:{})};
+}
+async function updateAssignment(client,beforeCollector,newCollector){
+  const owner=client.ownerUid||EDGAR_UID;const dest=client.id;
+  const oldRef=rootRef(`users/${beforeCollector}/assignedClients/${dest}`);
+  const newRef=rootRef(`users/${newCollector}/assignedClients/${dest}`);
+  await set(rootRef(`users/${owner}/clientes/${dest}/currentAssignedCollectorUid`),newCollector);
+  const collector=(window.MezaApp?.getData()?.collectors||[]).find(c=>c.id===newCollector);
+  await set(rootRef(`users/${owner}/clientes/${dest}/currentAssignedCollectorEmail`),collector?.email||'');
+  if(beforeCollector!==newCollector){await set(oldRef,null);await set(newRef,owner);}
+}
+async function persistDiff(current){
+  if(!isAuthenticated||!currentUser)throw new Error('No hay sesión autenticada.');
+  localWriteInProgress++;
+  try{
+  const before=baseline||{clients:[],tx:[],audit:[],tasks:[],collectors:[]};
+  const prevClients=new Map((before.clients||[]).map(c=>[c.id,c]));
+  const prevTx=new Set((before.tx||[]).map(t=>t.id));
+  const prevAudit=new Set((before.audit||[]).map(a=>a.id));
+  const prevTasks=new Map((before.tasks||[]).map(t=>[t.id,t]));
+  const currentClients=new Map((current.clients||[]).map(c=>[c.id,c]));
+  const newClientIds=new Set();
+  for(const c of current.clients||[]){
+    const old=prevClients.get(c.id);
+    if(!old){
+      if(currentRole!=='admin')throw new Error('Solo el administrador puede crear clientes.');
+      const txs=(current.tx||[]).filter(t=>t.clientId===c.id);
+      const node=newClientNode(c,txs);node.control360ClientId=c.id;
+      const clientRef=rootRef(`users/${EDGAR_UID}/clientes/${c.id}`);
+      const existing=await get(clientRef);
+      if(existing.exists()&&existing.val()?.control360ClientId!==c.id)throw new Error(`Conflicto: el clientId ${c.id} ya existe en Firebase.`);
+      if(!existing.exists())await set(clientRef,node);
+      await set(rootRef(`users/${c.collectorId||EDGAR_UID}/assignedClients/${c.id}`),EDGAR_UID);
+      newClientIds.add(c.id);
+      continue;
+    }
+    if(currentRole!=='admin'&&old.collectorId!==currentUser.uid)throw new Error('No puedes modificar clientes que no pertenecen a tu cartera.');
+    const owner=c.ownerUid||old.ownerUid||EDGAR_UID;const basePath=`users/${owner}/clientes/${c.id}`;
+    const patch={};
+    for(const [field,key] of [['name','nombre'],['item','producto'],['phone','telefono'],['address','direccion'],['notes','notas'],['weekly','abonoSemanal']])if(c[field]!==old[field])patch[key]=c[field]??'';
+    if(c.total!==old.total){
+      if(currentRole!=='admin')throw new Error('Solo el administrador puede modificar el costo total.');
+      const diff=Number(c.total)-Number(old.total);
+      if(diff<-.001)throw new Error('No se permite reducir el costo editando la ficha; registra un ajuste financiero autorizado para conservar el libro histórico.');
+      if(diff>.001){
+        await appendMovement({...c,ownerUid:owner},{id:`charge_adjust_${Date.now()}_${c.id}`,type:'charge',amount:diff,note:'Ajuste de cargo autorizado'});
+        patch.costo=Number(c.total);
+      }
+    }
+    if(c.archived!==old.archived)patch.archivada=!!c.archived;
+    if(c.deleted!==old.deleted){patch.deleted=!!c.deleted;patch.archivada=!!c.deleted||!!c.archived;patch.deletedAt=c.deleted?new Date().toISOString():null;patch.deletedBy=c.deleted?currentUser.email:null;}
+    if(c.collectorId!==old.collectorId){
+      if(currentRole!=='admin')throw new Error('Solo el administrador puede reasignar clientes.');
+      const to=(window.MezaApp?.getData()?.collectors||[]).find(x=>x.id===c.collectorId);
+      patch.currentAssignedCollectorUid=c.collectorId;patch.currentAssignedCollectorEmail=to?.email||'';
+      await updateAssignment({...c,ownerUid:owner},old.collectorId,c.collectorId);
+    }
+    if(Object.keys(patch).length)await update(rootRef(basePath),patch);
+  }
+  for(const tx of current.tx||[]){
+    if(prevTx.has(tx.id)||newClientIds.has(tx.clientId))continue;
+    const c=currentClients.get(tx.clientId);if(!c)continue;
+    if(currentRole!=='admin'&&c.collectorId!==currentUser.uid)throw new Error('No puedes registrar movimientos en una cuenta ajena.');
+    await appendMovement(c,tx);
+  }
+  for(const a of current.audit||[]){
+    if(prevAudit.has(a.id))continue;
+    const actor=currentUser.uid;
+    await set(rootRef(`users/${actor}/activity/${a.id}`),{...a,actorUid:actor,createdAt:new Date().toISOString()});
+  }
+  for(const t of current.tasks||[]){
+    const old=prevTasks.get(t.id);if(old&&JSON.stringify(old)===JSON.stringify(t))continue;
+    const owner=t.collectorId||currentUser.uid;
+    if(currentRole!=='admin'&&owner!==currentUser.uid)throw new Error('No puedes modificar tareas de otro cobrador.');
+    const nextTask={...t};
+    if(old&&old.collectorId&&old.collectorId!==owner){
+      if(currentRole!=='admin')throw new Error('Solo el administrador puede reasignar tareas entre cobradores.');
+      nextTask.reassignedFromUid=old.collectorId;nextTask.reassignedAt=new Date().toISOString();
+      await set(rootRef(`users/${owner}/tasks/${t.id}`),nextTask);
+      await set(rootRef(`users/${old.collectorId}/tasks/${t.id}`),null);
+    }else{
+      await set(rootRef(`users/${owner}/tasks/${t.id}`),nextTask);
+    }
+  }
+  const prevCollectors=new Map((before.collectors||[]).map(c=>[c.id,c]));
+  for(const c of current.collectors||[]){
+    const old=prevCollectors.get(c.id);if(!old)continue;
+    if(JSON.stringify([c.name,c.role,c.phone,c.route,c.shift,c.access])===JSON.stringify([old.name,old.role,old.phone,old.route,old.shift,old.access]))continue;
+    if(currentRole!=='admin')throw new Error('Solo el administrador puede modificar perfiles de cobradores.');
+    const patch={};if(c.name!==old.name)patch.nombre=c.name;if(c.role!==old.role)patch.puesto=c.role;if(c.phone!==old.phone)patch.telefono=c.phone;if(c.route!==old.route)patch.route=c.route;if(c.shift!==old.shift)patch.shift=c.shift;if(c.access!==old.access)patch.accessStatus=c.access==='active'?'active':'suspended';
+    if(Object.keys(patch).length)await update(rootRef(`users/${c.id}/profile`),patch);
+  }
+  if(currentRole==='admin'&&JSON.stringify(current.meta?.brand||{})!==JSON.stringify(before.meta?.brand||{})){const brandValue=clone(current.meta.brand||{});delete brandValue.logo;await set(rootRef('publicConfig/brand'),brandValue);}
+  const fresh=currentRole==='admin'?await loadAdminData():await loadCollectorData(currentUser.uid);
+  baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
+  }finally{localWriteInProgress=Math.max(0,localWriteInProgress-1);}
+}
+async function queueSync(current){
+  const snapshot=clone(current);
+  saveChain=saveChain.catch(()=>{}).then(()=>persistDiff(snapshot));
+  return saveChain;
+}
+async function derivePinHash(pin,salt){
+  const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(pin),'PBKDF2',false,['deriveBits']);
+  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:new TextEncoder().encode(salt),iterations:150000,hash:'SHA-256'},material,256);
+  return Array.from(new Uint8Array(bits)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function verifyAdminPin(pin){
+  if(currentRole!=='admin')return false;
+  const snap=await get(rootRef(`users/${EDGAR_UID}/settings`));const s=snap.val()||{};
+  if(!s.securityPinSalt||!s.securityPinHash){pinConfigured=false;window.MezaFirebase.pinConfigured=false;return false;}
+  return (await derivePinHash(pin,s.securityPinSalt))===s.securityPinHash;
+}
+async function setAdminPin(pin){
+  if(currentRole!=='admin')throw new Error('Solo el administrador puede configurar el PIN.');
+  const bytes=crypto.getRandomValues(new Uint8Array(24));const salt=Array.from(bytes).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const hash=await derivePinHash(pin,salt);
+  await update(rootRef(`users/${EDGAR_UID}/settings`),{securityPinSalt:salt,securityPinHash:hash,securityPinAlgorithm:'PBKDF2-SHA256',securityPinIterations:150000,securityPinUpdatedAt:new Date().toISOString(),securityPinUpdatedBy:currentUser.email});
+  pinConfigured=true;window.MezaFirebase.pinConfigured=true;window.MezaApp?.setPinConfigured(true);
+}
+async function startLocationShare(){
+  if(currentRole!=='collector')throw new Error('Solo una cuenta de cobrador puede compartir su ubicación.');
+  if(!navigator.geolocation)throw new Error('Este dispositivo no ofrece geolocalización.');
+  if(locationWatch!==null)return;
+  locationSharing=true;window.MezaFirebase.locationSharing=true;
+  await update(rootRef(`users/${currentUser.uid}/location`),{email:currentUser.email,sharing:true,startedAt:new Date().toISOString()});
+  locationWatch=navigator.geolocation.watchPosition(async pos=>{
+    try{await update(rootRef(`users/${currentUser.uid}/location`),{email:currentUser.email,sharing:true,lat:pos.coords.latitude,lng:pos.coords.longitude,accuracy:pos.coords.accuracy,updatedAt:new Date().toISOString()});}
+    catch(e){toast('No se pudo actualizar GPS: '+e.message,'error');}
+  },err=>{locationSharing=false;window.MezaFirebase.locationSharing=false;update(rootRef(`users/${currentUser.uid}/location`),{sharing:false,locationError:err.message,stoppedAt:new Date().toISOString()}).catch(()=>{});toast('No se pudo obtener GPS: '+err.message,'warning');},{enableHighAccuracy:true,maximumAge:10000,timeout:20000});
+  toast('Compartición de ubicación activada mientras la página esté abierta.','success');
+}
+async function stopLocationShare(){
+  if(locationWatch!==null){navigator.geolocation.clearWatch(locationWatch);locationWatch=null;}
+  locationSharing=false;window.MezaFirebase.locationSharing=false;
+  if(currentUser&&currentRole==='collector')await update(rootRef(`users/${currentUser.uid}/location`),{sharing:false,stoppedAt:new Date().toISOString()});
+  toast('Compartición de ubicación detenida.','success');
+}
+async function logout(){
+  try{if(locationWatch!==null)await stopLocationShare();await signOut(auth);}catch(e){toast('No se pudo cerrar la sesión: '+e.message,'error');}
+}
+function showGate(message){window.MezaApp?.setGateVisible(true);window.MezaApp?.setGateMessage(message);}
+function showApp(){window.MezaApp?.setGateVisible(false);}
+function setBusy(busy){const button=$('#firebaseLoginButton');if(button){button.disabled=busy;button.textContent=busy?'Validando…':'Iniciar sesión';}}
+function friendlyAuthError(error){
+  const code=error?.code||'';
+  const messages={
+    'auth/unauthorized-domain':'Este dominio no está autorizado en Firebase Authentication. En Firebase Console > Authentication > Settings > Authorized domains agrega novedadesmeza.site y www.novedadesmeza.site.',
+    'auth/invalid-credential':'Correo o contraseña incorrectos. Verifica los datos e inténtalo de nuevo.',
+    'auth/invalid-email':'El correo electrónico no tiene un formato válido.',
+    'auth/user-disabled':'Esta cuenta está deshabilitada. Contacta al administrador.',
+    'auth/too-many-requests':'Firebase bloqueó temporalmente los intentos. Espera unos minutos e inténtalo de nuevo.',
+    'auth/network-request-failed':'No se pudo conectar con Firebase. Revisa tu conexión e inténtalo otra vez.',
+    'auth/operation-not-allowed':'El acceso por correo y contraseña no está habilitado. Actívalo en Firebase Authentication > Método de acceso.',
+    'auth/invalid-api-key':'La configuración de Firebase no es válida. Revisa firebase-config.js.'
+  };
+  return messages[code]||`No se pudo iniciar sesión${code?` (${code})`:''}: ${error?.message||'Error desconocido.'}`;
+}
+
+
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+
+window.MezaApp?.setLoginLogo();
+if(!configReady){showGate('Falta completar firebase-config.js con la configuración de la aplicación web de Firebase.');status('CONFIGURACIÓN PENDIENTE',false);}
+else{
+  try{app=initializeApp(firebaseConfig);auth=getAuth(app);db=getDatabase(app);}
+  catch(e){showGate('No se pudo inicializar Firebase: '+e.message);status('ERROR FIREBASE',false);}
+}
+
+$('#firebaseLoginForm')?.addEventListener('submit',async event=>{
+  event.preventDefault();if(!configReady||!auth)return showGate('Completa primero firebase-config.js.');
+  const email=$('#firebaseLoginEmail')?.value.trim()||'',password=$('#firebaseLoginPassword')?.value||'';
+  if(!email||!password)return showGate('Escribe correo y contraseña.');
+  setBusy(true);showGate('Verificando cuenta y permisos…');
+  try{await signInWithEmailAndPassword(auth,email,password);}
+  catch(e){showGate(friendlyAuthError(e));setBusy(false);}
+});
+$('#firebaseResetButton')?.addEventListener('click',async()=>{
+  const email=$('#firebaseLoginEmail')?.value.trim()||'';if(!email)return showGate('Escribe primero tu correo para enviar el enlace.');
+  try{await sendPasswordResetEmail(auth,email);showGate('Si la cuenta existe, Firebase enviará un enlace para restablecer la contraseña.');}
+  catch(e){showGate(friendlyAuthError(e));}
+});
+
+if(configReady&&auth){
+ onAuthStateChanged(auth,async user=>{
+  if(!user){isAuthenticated=false;currentUser=null;currentRole=null;const message=authFailureMessage||'Inicia sesión para abrir tu cartera.';authFailureMessage='';showGate(message);status('SESIÓN CERRADA',false);setBusy(false);return;}
+  authFailureMessage='';showGate('Cargando cartera y permisos…');setBusy(true);
+  try{await activateUser(user);setBusy(false);}
+  catch(e){isAuthenticated=false;currentUser=null;currentRole=null;authFailureMessage=e.message||'No fue posible validar la cuenta.';showGate(authFailureMessage);status('ACCESO NO AUTORIZADO',false);setBusy(false);await signOut(auth);}
+ });
+}
