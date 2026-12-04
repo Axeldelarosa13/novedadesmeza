@@ -659,6 +659,7 @@ const kpi = (label,value,subtitle,iconName)=>`<div class="card kpi"><div class="
 const subtitleCard = (title,desc,control='')=>`<div class="card-head"><div><h3 class="card-title">${esc(title)}</h3>${desc?`<p class="card-desc">${esc(desc)}</p>`:''}</div>${control}</div>`;
 const empty = (title,description='')=>`<div class="empty">${ico('info')}<strong style="color:var(--ink)">${esc(title)}</strong>${description?`<p>${esc(description)}</p>`:''}</div>`;
 const selectedButton = (value,active,action,label,extra='')=>`<button class="seg-btn ${value===active?'active':''}" data-action="${action}" data-value="${esc(value)}" ${extra}>${esc(label)}</button>`;
+const btn = (label,iconName,action,classes='btn',extra='') => `<button type="button" class="${esc(classes)}" data-action="${esc(action)}" ${extra}>${iconName?ico(iconName,'sm'):''}<span>${esc(label)}</span></button>`;
 
 function recentFeed(limit=5,collectorId='all'){
   const list=allTx().filter(t=>collectorId==='all'||t.collectorId===collectorId).slice(0,limit);
