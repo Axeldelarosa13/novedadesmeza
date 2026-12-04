@@ -622,13 +622,44 @@ function ensureDataShape(){
 const brand=()=>data.meta?.brand||defaultBrand();
 ensureDataShape();
 const save=()=>{if(!window.MezaFirebase?.isAuthenticated)throw new Error('Inicia sesión para guardar cambios.');window.MezaApp?.setConnection('SINCRONIZANDO',true);return window.MezaFirebase.queueSync(data).then(()=>window.MezaApp?.setConnection('FIREBASE EN LÍNEA',true)).catch(e=>{window.MezaApp?.setConnection('ERROR DE SINCRONIZACIÓN',false);toast('No se sincronizó el cambio con Firebase: '+e.message,'error');});};
-const collector = id => data.collectors.find(x=>x.id===id);
-const client = id => data.clients.find(x=>x.id===id);
-const allTx = () => data.tx.slice().sort((a,b)=>b.at.localeCompare(a.at));
-const paid = id => data.tx.filter(t=>t.clientId===id&&['payment','initial'].includes(t.type)).reduce((sum,t)=>sum+t.amount,0);
+// Lightweight read-only indexes. Invalidate when Firebase replaces arrays or transactions are appended.
+let txIndexCache={source:null,length:-1,sorted:[],paidByClient:new Map(),latestPaymentByClient:new Map()};
+function txIndex(){
+ const tx=data.tx||[];
+ if(txIndexCache.source===tx&&txIndexCache.length===tx.length)return txIndexCache;
+ const sorted=tx.slice().sort((a,b)=>b.at.localeCompare(a.at));
+ const paidByClient=new Map(),latestPaymentByClient=new Map();
+ for(const t of sorted){
+  if(t.type==='payment'||t.type==='initial'){
+   paidByClient.set(t.clientId,(paidByClient.get(t.clientId)||0)+t.amount);
+   if(t.type==='payment'&&!latestPaymentByClient.has(t.clientId))latestPaymentByClient.set(t.clientId,t);
+  }
+ }
+ txIndexCache={source:tx,length:tx.length,sorted,paidByClient,latestPaymentByClient};
+ return txIndexCache;
+}
+let clientLookup={source:null,length:-1,byId:new Map()},collectorLookup={source:null,length:-1,byId:new Map()};
+const collector=id=>{
+ const arr=data.collectors||[];
+ if(collectorLookup.source!==arr||collectorLookup.length!==arr.length)collectorLookup={source:arr,length:arr.length,byId:new Map(arr.map(c=>[c.id,c]))};
+ return collectorLookup.byId.get(id);
+};
+const client=id=>{
+ const arr=data.clients||[];
+ if(clientLookup.source!==arr||clientLookup.length!==arr.length)clientLookup={source:arr,length:arr.length,byId:new Map(arr.map(c=>[c.id,c]))};
+ return clientLookup.byId.get(id);
+};
+const allTx = () => txIndex().sorted;
+const paid = id => txIndex().paidByClient.get(id)||0;
 const balance = c => Math.max(0,Math.round((c.total-paid(c.id))*100)/100);
-const lastPayment = id => allTx().find(t=>t.clientId===id&&t.type==='payment');
-const clientStatus = c => c.deleted?'deleted':c.archived?'archived':balance(c)<.01?'paid':(!lastPayment(c.id) || (new Date()-new Date(lastPayment(c.id).at))/86400000>8)?'late':'active';
+const lastPayment = id => txIndex().latestPaymentByClient.get(id)||null;
+const clientStatus = c => {
+ if(c.deleted)return 'deleted';
+ if(c.archived)return 'archived';
+ if(balance(c)<.01)return 'paid';
+ const last=lastPayment(c.id);
+ return !last||(Date.now()-new Date(last.at).getTime())/86400000>8?'late':'active';
+};
 const clientStatusLabel = x=>({archived:'Archivada',deleted:'Dada de baja',paid:'Liquidada',late:'Atrasada',active:'Al corriente'})[x];
 const clientStatusTone = x=>({archived:'gray',deleted:'red',paid:'green',late:'orange',active:'blue'})[x];
 const collected = (day=today(),collectorId='all') => data.tx.filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)===day&&(collectorId==='all'||t.collectorId===collectorId)).reduce((s,t)=>s+t.amount,0);
