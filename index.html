@@ -659,6 +659,62 @@ const kpi = (label,value,subtitle,iconName)=>`<div class="card kpi"><div class="
 const subtitleCard = (title,desc,control='')=>`<div class="card-head"><div><h3 class="card-title">${esc(title)}</h3>${desc?`<p class="card-desc">${esc(desc)}</p>`:''}</div>${control}</div>`;
 const empty = (title,description='')=>`<div class="empty">${ico('info')}<strong style="color:var(--ink)">${esc(title)}</strong>${description?`<p>${esc(description)}</p>`:''}</div>`;
 const selectedButton = (value,active,action,label,extra='')=>`<button class="seg-btn ${value===active?'active':''}" data-action="${action}" data-value="${esc(value)}" ${extra}>${esc(label)}</button>`;
+/* Utilidades de interfaz conectadas a los datos reales de Firebase. */
+function barChart(days=7){
+ const count=Math.max(1,Math.min(30,Number(days)||7));
+ const daily=Array.from({length:count},(_,i)=>{
+  const date=dayOffset(i+1-count);
+  return {date,amount:Math.max(0,collected(date))};
+ });
+ const peak=Math.max(0,...daily.map(d=>d.amount));
+ if(peak===0)return empty('Aún no hay cobros para este periodo','Los importes aparecerán cuando existan pagos registrados.');
+ const shortAmount=n=>new Intl.NumberFormat('es-MX',{notation:'compact',maximumFractionDigits:1}).format(n);
+ const bars=daily.map((d,i)=>{
+  const date=new Date(d.date+'T12:00:00');
+  const showLabel=count<=14||i%3===0||i===count-1;
+  const dayLabel=showLabel?date.toLocaleDateString('es-MX',{day:'numeric',month:count>7?'numeric':undefined,weekday:count<=7?'short':undefined}):'';
+  const percent=d.amount>0?Math.max(5,Math.round(d.amount/peak*100)):0;
+  const amountLabel=count<=7?shortAmount(d.amount):(count<=14&&i%2===0?shortAmount(d.amount):'');
+  const fullLabel=date.toLocaleDateString('es-MX',{day:'numeric',month:'long',year:'numeric'})+': '+fmt(d.amount);
+  return `<div class="chart-col" title="${esc(fullLabel)}"><div class="chart-rail"><div class="chart-bar ${d.date===today()?'today':''}" style="height:${percent}%;${d.amount===0?'min-height:0;':''}" aria-label="${esc(fullLabel)}"></div></div><span class="chart-day">${esc(dayLabel||' ')}</span><span class="chart-amount">${esc(amountLabel||' ')}</span></div>`;
+ }).join('');
+ return `<div style="overflow-x:auto;max-width:100%;padding-bottom:5px" aria-label="Cobranza de los últimos ${count} días"><div class="chart-bars" style="min-width:${count>14?780:count>7?520:0}px">${bars}</div></div>`;
+}
+function filteredCollectors(){
+ const search=String(state.collectorSearch||'').trim().toLocaleLowerCase('es-MX');
+ const filter=state.collectorFilter||'all';
+ const list=(data.collectors||[]).filter(c=>{
+  const haystack=[c.name,c.email,c.phone,c.route,c.zone,c.shift].map(v=>String(v||'')).join(' ').toLocaleLowerCase('es-MX');
+  if(search&&!haystack.includes(search))return false;
+  if(filter==='active'&&c.access!=='active')return false;
+  if(filter==='gps'&&gpsStatus(c)!=='live')return false;
+  if(filter==='offline'&&gpsStatus(c)!=='offline')return false;
+  return true;
+ });
+ const sort=state.collectorSort||'amount';
+ list.sort((a,b)=>{
+  if(sort==='name')return String(a.name||'').localeCompare(String(b.name||''),'es');
+  if(sort==='pending')return totalPending(b.id)-totalPending(a.id);
+  if(sort==='signal'){
+   const level=s=>({live:2,stale:1,offline:0})[gpsStatus(s)]??0;
+   return level(b)-level(a)||(Number(a.lastSeenMin)||0)-(Number(b.lastSeenMin)||0);
+  }
+  return periodCollected(b.id,state.collectorPeriod)-periodCollected(a.id,state.collectorPeriod);
+ });
+ return list;
+}
+function applyBranding(){
+ const info=brand();
+ const name=String(info.name||'Novedades Meza').trim();
+ const tag=String(info.tag||'CONTROL 360').trim();
+ const nameEl=$('#brandNameSide');
+ if(nameEl){
+  const chunks=name.split(/\s+/);
+  nameEl.innerHTML=chunks.length>1?esc(chunks.slice(0,-1).join(' '))+'<br>'+esc(chunks.at(-1)):esc(name);
+ }
+ const tagEl=$('#brandTagSide');if(tagEl)tagEl.textContent=tag;
+ document.title=name+' · '+tag;
+}
 const btn = (label,iconName,action,classes='btn',extra='') => `<button type="button" class="${esc(classes)}" data-action="${esc(action)}" ${extra}>${iconName?ico(iconName,'sm'):''}<span>${esc(label)}</span></button>`;
 
 function recentFeed(limit=5,collectorId='all'){
@@ -853,7 +909,7 @@ function openClientDrawer(clientId){
  <div class="drawer-section"><h3 class="card-title" style="margin-bottom:8px">Notas internas</h3><p class="card-desc" style="line-height:1.7">${esc(c.notes||'Sin notas registradas.')}</p></div>
  ${adminActions}${standardActions}
  <div class="drawer-section"><h3 class="card-title" style="margin-bottom:13px">Historial de pagos</h3>${moves.length?moves.map(t=>`<div class="feed-item"><div class="feed-ico">${ico('receipt','sm')}</div><div class="feed-desc"><strong>${t.type==='charge'?'Cargo':t.type==='initial'?'Enganche':'Abono'}</strong><p>${esc(when(t.at))} · ${esc(t.method)}</p></div><div class="feed-amount">${fmt(t.amount)}</div></div>`).join(''):empty('Aún no hay pagos')}</div>
- <div class="notice">Los movimientos financieros se conservan aunque el cliente sea archivado o dado de baja. Esta versión es una simulación local.</div>`;
+ <div class="notice">Los movimientos financieros se conservan en el historial aunque el cliente sea archivado o dado de baja.</div>`;
  $('#drawerBackdrop').classList.add('show');$('#detailDrawer').classList.add('show');document.body.style.overflow='hidden';
 }
 function closeDrawer(){ $('#drawerBackdrop').classList.remove('show');$('#detailDrawer').classList.remove('show');document.body.style.overflow=''; }
@@ -1039,7 +1095,7 @@ function modalNewClient(){
  <div class="form-row"><label class="input-label">Teléfono / WhatsApp <input class="field" name="phone" maxlength="25" placeholder="55 1234 5678"></label><label class="input-label">Notas internas <input class="field" name="notes" maxlength="180" placeholder="Referencia para la visita"></label></div>
  <div class="form-row"><label class="input-label">Costo total ($) <input class="field" name="total" type="number" required min="1" step="0.01" placeholder="6500"></label><label class="input-label">Enganche ($) <input class="field" name="down" type="number" min="0" step="0.01" value="0"></label></div>
  <div class="form-row"><label class="input-label">Abono semanal ($) <input class="field" name="weekly" type="number" required min="1" step="0.01" placeholder="350"></label>${isAdminMode()?`<label class="input-label">Cobrador asignado <select class="select" name="collectorId" required>${data.collectors.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>`:`<input type="hidden" name="collectorId" value="${esc(state.activeCollectorId)}"><div class="notice">El cliente se agregará a tu cartera asignada.</div>`}</div>
- <div class="notice">${window.MezaFirebase?.isAuthenticated?'El cliente y su saldo inicial se guardarán en Firebase bajo la cuenta administradora.':'La cuenta y el enganche son una simulación local.'}</div>
+ <div class="notice">${window.MezaFirebase?.isAuthenticated?'El cliente y su saldo inicial se guardarán en Firebase bajo la cuenta administradora.':'El registro requiere permisos y conexión activa con Firebase.'}</div>
  <div class="modal-actions"><button type="button" class="btn" data-action="close-modal">Cancelar</button><button type="submit" class="btn primary">${ico('plus','sm')} Guardar cliente</button></div></form>`);
  $('#newClientForm input[name="name"]')?.focus();
 }
