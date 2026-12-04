@@ -27,7 +27,7 @@
     --red-light:#452a28; --blue-light:#252e41; --shadow:0 12px 34px rgba(0,0,0,.1);
   }
   *,*::before,*::after{box-sizing:border-box}
-  html{scroll-behavior:smooth} body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--font);font-size:14px;-webkit-font-smoothing:antialiased;min-height:100vh}
+  html{scroll-behavior:auto} body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--font);font-size:14px;-webkit-font-smoothing:antialiased;min-height:100vh}
   button,input,select,textarea{font:inherit}button{cursor:pointer}a{color:inherit;text-decoration:none}img,svg{max-width:100%}
   button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid rgba(217,170,115,.5);outline-offset:2px}
   .icon{width:19px;height:19px;flex:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
@@ -206,8 +206,9 @@
   .settings-line{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding:20px 0}.settings-line:last-child{border-bottom:0}.settings-line h4{margin:0 0 5px;font-size:13px}.settings-line p{margin:0;font-size:11px;line-height:1.6;color:var(--muted)}
   .live-demo{display:inline-flex;align-items:center;gap:7px;background:var(--orange-light);color:var(--orange);border-radius:8px;padding:7px 9px;font-size:10px;font-weight:800}
   .bottom-banner{display:flex;gap:9px;align-items:center;background:var(--card);border:1px dashed var(--line);padding:13px 16px;border-radius:12px;color:var(--muted);font-size:11px;margin-top:22px;line-height:1.5}
-  .reveal{animation:rise .33s ease both}
-  @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+  .reveal{animation:rise .14s ease-out both}
+  button,[role="button"]{touch-action:manipulation}
+  @keyframes rise{from{opacity:.94;transform:translateY(3px)}to{opacity:1;transform:translateY(0)}}
   @keyframes toastIn{from{transform:translateY(14px);opacity:0}to{transform:translateY(0);opacity:1}}
   @keyframes fade{from{opacity:0}to{opacity:1}}
   @keyframes modalIn{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
@@ -483,9 +484,14 @@ const dayOffset = offset => {const d = new Date(); d.setHours(12,0,0,0);d.setDat
 const dateTime = (offset, hour=13, minute=0) => `${dayOffset(offset)}T${pad(hour)}:${pad(minute)}:00`;
 const today = () => isoDate();
 const localNow = () => { const d=new Date(); return `${isoDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
-const humanDate = s => {if(!s)return '—';const d=new Date(`${s.slice(0,10)}T12:00:00`);return d.toLocaleDateString('es-MX',{day:'numeric',month:'short',year:'numeric'});};
-const shortDate = s => {if(!s)return '—';const d=new Date(`${s.slice(0,10)}T12:00:00`);return d.toLocaleDateString('es-MX',{day:'numeric',month:'short'});};
-const humanTime = s => s ? new Date(s).toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'}) : '—';
+// Reuse locale formatters instead of constructing one for every history row.
+const humanDateFormatter=new Intl.DateTimeFormat('es-MX',{day:'numeric',month:'short',year:'numeric'});
+const shortDateFormatter=new Intl.DateTimeFormat('es-MX',{day:'numeric',month:'short'});
+const humanTimeFormatter=new Intl.DateTimeFormat('es-MX',{hour:'2-digit',minute:'2-digit'});
+const formatValidDate=(formatter,d)=>Number.isNaN(d.getTime())?d.toLocaleString('es-MX'):formatter.format(d);
+const humanDate = s => s?formatValidDate(humanDateFormatter,new Date(s.slice(0,10)+'T12:00:00')):'—';
+const shortDate = s => s?formatValidDate(shortDateFormatter,new Date(s.slice(0,10)+'T12:00:00')):'—';
+const humanTime = s => s?formatValidDate(humanTimeFormatter,new Date(s)):'—';
 const when = s => s ? `${humanDate(s)} · ${humanTime(s)}` : 'Sin registro';
 const initials = name => String(name).trim().split(/\s+/).slice(0,2).map(x=>x[0]||'').join('').toUpperCase();
 const tone = ['#a36c47','#62878a','#7670ae','#8a9164','#ba765e'];
@@ -625,19 +631,36 @@ const brand=()=>data.meta?.brand||defaultBrand();
 ensureDataShape();
 const save=()=>{if(!window.MezaFirebase?.isAuthenticated)throw new Error('Inicia sesión para guardar cambios.');window.MezaApp?.setConnection('SINCRONIZANDO',true);return window.MezaFirebase.queueSync(data).then(()=>window.MezaApp?.setConnection('FIREBASE EN LÍNEA',true)).catch(e=>{window.MezaApp?.setConnection('ERROR DE SINCRONIZACIÓN',false);toast('No se sincronizó el cambio con Firebase: '+e.message,'error');});};
 // Lightweight read-only indexes. Invalidate when Firebase replaces arrays or transactions are appended.
-let txIndexCache={source:null,length:-1,sorted:[],paidByClient:new Map(),latestPaymentByClient:new Map()};
+let txIndexCache={source:null,length:-1};
 function txIndex(){
  const tx=data.tx||[];
  if(txIndexCache.source===tx&&txIndexCache.length===tx.length)return txIndexCache;
  const sorted=tx.slice().sort((a,b)=>b.at.localeCompare(a.at));
- const paidByClient=new Map(),latestPaymentByClient=new Map();
+ const paidByClient=new Map(),latestPaymentByClient=new Map(),daily=new Map();
+ const allPayments=[],paymentsByCollector=new Map(),periodCache=new Map();
+ const dailyBucket=day=>{if(!daily.has(day))daily.set(day,{total:0,totals:new Map(),rows:[],byCollector:new Map()});return daily.get(day);};
+ // Preserve the original transaction order for sums and period exports.
+ for(const t of tx){
+  if(t.type!=='payment'&&t.type!=='initial')continue;
+  const bucket=dailyBucket(t.at.slice(0,10));
+  bucket.total+=t.amount;
+  bucket.totals.set(t.collectorId,(bucket.totals.get(t.collectorId)||0)+t.amount);
+  allPayments.push(t);
+  if(!paymentsByCollector.has(t.collectorId))paymentsByCollector.set(t.collectorId,[]);
+  paymentsByCollector.get(t.collectorId).push(t);
+ }
+ // Keep chronological ordering identical to the previous history and daily cuts.
  for(const t of sorted){
   if(t.type==='payment'||t.type==='initial'){
    paidByClient.set(t.clientId,(paidByClient.get(t.clientId)||0)+t.amount);
    if(t.type==='payment'&&!latestPaymentByClient.has(t.clientId))latestPaymentByClient.set(t.clientId,t);
+   const bucket=dailyBucket(t.at.slice(0,10));
+   bucket.rows.push(t);
+   if(!bucket.byCollector.has(t.collectorId))bucket.byCollector.set(t.collectorId,[]);
+   bucket.byCollector.get(t.collectorId).push(t);
   }
  }
- txIndexCache={source:tx,length:tx.length,sorted,paidByClient,latestPaymentByClient};
+ txIndexCache={source:tx,length:tx.length,sorted,paidByClient,latestPaymentByClient,daily,allPayments,paymentsByCollector,periodCache};
  return txIndexCache;
 }
 let clientLookup={source:null,length:-1,byId:new Map()},collectorLookup={source:null,length:-1,byId:new Map()};
@@ -664,8 +687,8 @@ const clientStatus = c => {
 };
 const clientStatusLabel = x=>({archived:'Archivada',deleted:'Dada de baja',paid:'Liquidada',late:'Atrasada',active:'Al corriente'})[x];
 const clientStatusTone = x=>({archived:'gray',deleted:'red',paid:'green',late:'orange',active:'blue'})[x];
-const collected = (day=today(),collectorId='all') => data.tx.filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)===day&&(collectorId==='all'||t.collectorId===collectorId)).reduce((s,t)=>s+t.amount,0);
-const txOn = (day=today(),collectorId='all') => allTx().filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)===day&&(collectorId==='all'||t.collectorId===collectorId));
+const collected = (day=today(),collectorId='all') => {const b=txIndex().daily.get(day);return b?(collectorId==='all'?b.total:(b.totals.get(collectorId)||0)):0;};
+const txOn = (day=today(),collectorId='all') => {const b=txIndex().daily.get(day);return b?(collectorId==='all'?b.rows:(b.byCollector.get(collectorId)||[])).slice():[];};
 const totalPending = (colId='all') => data.clients.filter(c=>!c.archived&&!c.deleted&&(colId==='all'||c.collectorId===colId)).reduce((s,c)=>s+balance(c),0);
 const gpsStatus = c => c.access==='paused'?'offline':c.gps;
 const gpsLabel = c=>({live:'En vivo',stale:'Señal antigua',offline:'Sin señal'})[gpsStatus(c)];
@@ -673,8 +696,19 @@ const gpsTone = c=>({live:'green',stale:'orange',offline:'gray'})[gpsStatus(c)];
 const gpsLast = c=>c.hasLocation===false?'Sin ubicación registrada':gpsStatus(c)==='offline'?`Última señal hace ${c.lastSeenMin} min`:`Última señal hace ${c.lastSeenMin} min`;
 const collectorTodayTx = id => txOn(today(),id);
 const periodStart = period => {const days=period==='all'?0:Math.max(1,Number(period)||7);return days?dayOffset(1-days):'0000-01-01';};
-const periodTransactions = (collectorId='all',period='7') => {const start=periodStart(period);return data.tx.filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)>=start&&t.at.slice(0,10)<=today()&&(collectorId==='all'||t.collectorId===collectorId));};
-const periodCollected = (collectorId='all',period='7') => periodTransactions(collectorId,period).reduce((sum,t)=>sum+t.amount,0);
+const periodStats = (collectorId='all',period='7') => {
+ const index=txIndex(),start=periodStart(period),end=today(),key=start+'|'+end;
+ if(index.periodCache.size>12)index.periodCache.clear();
+ if(!index.periodCache.has(key))index.periodCache.set(key,new Map());
+ const cache=index.periodCache.get(key);
+ if(cache.has(collectorId))return cache.get(collectorId);
+ const source=collectorId==='all'?index.allPayments:(index.paymentsByCollector.get(collectorId)||[]);
+ const rows=source.filter(t=>{const day=t.at.slice(0,10);return day>=start&&day<=end;});
+ const result={rows,total:rows.reduce((sum,t)=>sum+t.amount,0)};
+ cache.set(collectorId,result);return result;
+};
+const periodTransactions = (collectorId='all',period='7') => periodStats(collectorId,period).rows.slice();
+const periodCollected = (collectorId='all',period='7') => periodStats(collectorId,period).total;
 const periodLabel = period => period==='all'?'Histórico':period==='1'?'Hoy':`${period} días`;
 const latestCollectorActivity = id => allActivities().find(a=>a.collectorId===id)||null;
 const clientCount = (id,activeOnly=true) => data.clients.filter(c=>c.collectorId===id&&!c.deleted&&(!activeOnly||!c.archived)).length;
@@ -919,9 +953,9 @@ function visibleClients(){
 }
 function updateClientRows(){
  const tbody=$('#clientsRows');if(!tbody)return;
- const list=visibleClients();
+ const list=visibleClients(),selectedIds=new Set(state.selectedClientIds||[]);
  tbody.innerHTML=list.length?list.slice(0,state.clientVisibleCount||80).map(c=>{
-  const balanceNow=balance(c),percent=Math.min(100,Math.round(paid(c.id)/c.total*100));const st=clientStatus(c);const selected=(state.selectedClientIds||[]).includes(c.id);
+  const balanceNow=balance(c),percent=Math.min(100,Math.round(paid(c.id)/c.total*100));const st=clientStatus(c);const selected=selectedIds.has(c.id);
   return `<tr class="${selected?'client-selected':''} ${c.deleted?'deleted-row':''}">${isAdminMode()?`<td class="client-select-cell"><input type="checkbox" class="client-select-checkbox" data-client-select="${esc(c.id)}" aria-label="Seleccionar ${esc(c.name)}" ${selected?'checked':''} ${c.archived||c.deleted?'disabled':''}></td>`:''}<td><div class="who">${avatar(c.name,colorAv(collector(c.collectorId)))}<div><strong>${esc(c.name)} ${c.portfolioTag==='RAMON'?'<span class="portfolio-tag">CARTERA DE RAMÓN</span>':''}</strong><small>${esc(c.folio)} · ${esc(c.item)}</small></div></div></td><td>${esc(collector(c.collectorId)?.name||'Sin asignar')}</td><td style="font-weight:800">${fmt(balanceNow)}</td><td><div class="progress"><b style="width:${percent}%"></b></div><small style="color:var(--muted)">${percent}% pagado</small></td><td>${pill(clientStatusLabel(st),clientStatusTone(st))}</td><td><button class="table-action" data-action="client-detail" data-id="${esc(c.id)}">Ver detalle ${ico('chevron-right','sm')}</button></td></tr>`;
  }).join(''):`<tr><td colspan="${isAdminMode()?7:6}">${empty('No hay clientes para este filtro','Modifica la búsqueda para ver otros resultados.')}</td></tr>`;
  const pagination=$('#clientsPagination');
@@ -938,7 +972,8 @@ function updateClientSelectionUI(visibleList=visibleClients()){
  const counter=$('#selectedClientCount');if(counter)counter.textContent=String(count);
  const assign=$('#bulkAssignBtn');if(assign)assign.disabled=count===0;
  const selectable=visibleList.filter(c=>!c.archived&&!c.deleted);
- const selectedVisible=selectable.filter(c=>state.selectedClientIds.includes(c.id)).length;
+ const selectedIds=new Set(state.selectedClientIds);
+ const selectedVisible=selectable.filter(c=>selectedIds.has(c.id)).length;
  const master=$('#selectVisibleClients');if(master){master.checked=selectable.length>0&&selectedVisible===selectable.length;master.indeterminate=selectedVisible>0&&selectedVisible<selectable.length;master.disabled=selectable.length===0;}
 }
 function openClientDrawer(clientId){
@@ -1052,22 +1087,21 @@ function filteredActivities(){
    &&(!q||[c?.name,c?.folio,u?.name,activityName(a.action),a.detail].some(x=>String(x||'').toLowerCase().includes(q)));
  });
 }
-function activityRows(){
- const list=filteredActivities();
+function activityRows(list=filteredActivities()){
  return list.length?list.slice(0,140).map(a=>{
  const c=client(a.clientId),u=collector(a.collectorId);
  return `<div class="activity-item" style="padding:16px 0"><div class="activity-bullet">${ico(activityIcon(a.action),'sm')}</div><div class="activity-main"><h4>${esc(activityName(a.action))}${c?` · ${esc(c.name)}`:''}</h4><p>${esc(u?.name||'Sistema')} · ${esc(a.detail||'Registro de operación')}</p><small>${esc(when(a.at))} ${a.method?'· '+esc(a.method):''}</small></div>${a.amount!==null?`<strong class="activity-amount">+${fmt(a.amount)}</strong>`:`${pill('Bitácora','gray')}`}</div>`;
  }).join(''):empty('No hay resultados para tu búsqueda');
 }
 function renderActivity(){
- const all=allActivities();
+ const all=allActivities(),filtered=filteredActivities();
  return `<div class="reveal">${headline('AUDITORÍA Y ACTIVIDAD','Actividad y movimientos','Bitácora individual de cobradores: cobros, visitas, notas, accesos y horarios.',`${btn('Registrar visita','plus','new-visit','btn primary')}${btn('Exportar movimientos','download','export-activity','btn')}`)}
  <div class="kpi-row">${kpi('Movimientos históricos',all.length,'Registros disponibles','activity')}${kpi('Pagos y enganches',data.tx.filter(t=>['payment','initial'].includes(t.type)).length,'Registros financieros','wallet')}${kpi('Visitas reportadas',data.audit.filter(a=>a.action==='visita').length,(window.MezaFirebase?.isAuthenticated?'Actividad sincronizada':'Bitácora sincronizada'),'map-pin')}${kpi('Operaciones de hoy',all.filter(a=>a.at.slice(0,10)===today()).length,'Acciones registradas','calendar')}</div>
  <section class="card card-pad">
   <div class="toolbar"><input class="field search" id="activitySearch" value="${esc(state.searchActivity)}" placeholder="Buscar cliente, cobrador, evento…" type="search"><select id="activityCollector" class="select"><option value="all">Todos los cobradores</option>${data.collectors.map(c=>`<option value="${c.id}" ${state.activityCollector===c.id?'selected':''}>${esc(c.name)}</option>`).join('')}</select></div>
   <div class="toolbar activity-date-toolbar"><label class="input-label">Desde <input class="field" id="activityFrom" type="date" value="${esc(state.activityFrom)}" max="${today()}"></label><label class="input-label">Hasta <input class="field" id="activityTo" type="date" value="${esc(state.activityTo)}" max="${today()}"></label><button class="btn sm" data-action="clear-activity-dates">Limpiar fechas</button></div>
-  <div class="toolbar"><div class="segment">${selectedButton('all',state.activityType,'activity-filter','Todo')}${selectedButton('payments',state.activityType,'activity-filter','Pagos')}${selectedButton('visits',state.activityType,'activity-filter','Visitas / notas')}${selectedButton('sessions',state.activityType,'activity-filter','Sesiones / accesos')}</div><div class="small muted" id="activityCount">${filteredActivities().length} resultados</div></div>
-  <div id="activityRows">${activityRows()}</div>
+  <div class="toolbar"><div class="segment">${selectedButton('all',state.activityType,'activity-filter','Todo')}${selectedButton('payments',state.activityType,'activity-filter','Pagos')}${selectedButton('visits',state.activityType,'activity-filter','Visitas / notas')}${selectedButton('sessions',state.activityType,'activity-filter','Sesiones / accesos')}</div><div class="small muted" id="activityCount">${filtered.length} resultados</div></div>
+  <div id="activityRows">${activityRows(filtered)}</div>
  </section>${connectionFooter()}</div>`;
 }
 function renderReports(){
@@ -1340,7 +1374,7 @@ function setView(view,id){
  else if(['dashboard','operations','clients','cash','collectors','gps','activity','reports','settings'].includes(view)){
   state.view=view;if(view==='gps'&&id)state.gpsFocus=id;
  }
- closeNav();render();window.scrollTo({top:0,behavior:'smooth'});
+ closeNav();render();window.scrollTo({top:0,behavior:'auto'});
 }
 function render(){
  if(!isAdminMode()&&isAdminOnlyView(state.view))state.view='dashboard';
@@ -1367,7 +1401,7 @@ function render(){
  $$('.mobile-nav [data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===navView));
  $('#navClientCount').textContent=data.clients.filter(c=>!c.archived&&!c.deleted&&(isAdminMode()||c.collectorId===state.activeCollectorId)).length;
  const taskBadge=$('#navTaskCount');if(taskBadge)taskBadge.textContent=isAdminMode()?openTasks().length:data.tasks.filter(t=>t.collectorId===state.activeCollectorId&&t.status!=='done').length;
- const alertBadge=$('#opsAlertBadge');if(alertBadge)alertBadge.textContent=String(opsAlertList().length);
+ const alertBadge=$('#opsAlertBadge');if(alertBadge)alertBadge.textContent=String(opsAlertCount());
  $('#navCollectorCount').textContent=data.collectors.length;
  $('#navGpsCount').textContent=data.collectors.filter(c=>gpsStatus(c)==='live').length;
  applyRoleAccess();
@@ -1424,6 +1458,15 @@ const opsAlertList=()=>{
   alerts.push({key:`gps-${c.id}`,kind:'gps',id:c.id,priority:2,title:`${c.name} · señal no reciente`,detail:`${gpsStatus(c)==='offline'?'Sin señal':'Señal antigua'} · Última ubicación reportada`,action:'gps-focus',label:'Ver mapa'});
  });
  return alerts.sort((a,b)=>a.priority-b.priority||a.title.localeCompare(b.title,'es'));
+};
+// Navigation only needs a count, not hundreds of formatted/sorted alert cards.
+const opsAlertCount=()=>{
+ const admin=isAdminMode(),uid=state.activeCollectorId,day=today();
+ let count=0;
+ for(const t of data.tasks)if(t.status!=='done'&&t.due<day&&(admin||t.collectorId===uid))count++;
+ for(const c of data.clients)if(!c.archived&&!c.deleted&&clientStatus(c)==='late'&&balance(c)>.01&&(admin||c.collectorId===uid))count++;
+ if(admin)for(const c of data.collectors)if(gpsStatus(c)!=='live')count++;
+ return count;
 };
 const taskTypeName=type=>({visita:'Visita domiciliaria',cobranza:'Cobranza',seguimiento:'Seguimiento'})[type]||'Tarea';
 const taskPriorityName=priority=>({alta:'Alta',media:'Media',baja:'Baja'})[priority]||'Media';
@@ -1587,6 +1630,13 @@ function exportOpsTasks(){
  toast('Agenda exportada.');
 }
 
+// Filter changes should refresh only the affected results, not the full page.
+function updateSegment(action,value,refresh){
+ const root=$('#view');
+ if(!root)return render();
+ $$('[data-action="'+action+'"]',root).forEach(b=>b.classList.toggle('active',b.dataset.value===value));
+ refresh();
+}
 function handleAction(button){
  const action=button.dataset.action,id=button.dataset.id,value=button.dataset.value;
  switch(action){
@@ -1603,8 +1653,8 @@ function handleAction(button){
   case 'bulk-modal-select-visible':{const root=$('#bulkClientList');root?.querySelectorAll('[data-bulk-client-row]').forEach(row=>{if(row.style.display!=='none'){const input=row.querySelector('input[name="clientIds"]');if(input)input.checked=true;}});updateBulkModalSelectionUI();break;}
   case 'bulk-modal-clear':$('#bulkClientList')?.querySelectorAll('input[name="clientIds"]').forEach(input=>input.checked=false);updateBulkModalSelectionUI();break;
   case 'task-status':{const task=data.tasks.find(t=>t.id===id);if(!task||(!isAdminMode()&&task.collectorId!==state.activeCollectorId)||!['pending','doing','done'].includes(value))break;task.status=value;if(value==='done')task.completedAt=localNow();else delete task.completedAt;data.audit.push({id:makeId('audit'),collectorId:task.collectorId,clientId:task.clientId,action:'tarea',at:localNow(),detail:`Actividad ${value==='done'?'finalizada':value==='doing'?'iniciada':'reabierta'}: ${task.title}`});save();render();toast('Estado de la actividad actualizado.');break;}
-  case 'ops-filter':state.opFilter=value;render();break;
-  case 'ops-layout':state.opLayout=value;render();break;
+  case 'ops-filter':state.opFilter=value;updateSegment(action,value,updateOpsCards);break;
+  case 'ops-layout':state.opLayout=value;updateSegment(action,value,updateOpsCards);break;
   case 'export-tasks':exportOpsTasks();break;
   case 'new-client':if(window.MezaFirebase?.isAuthenticated&&!isAdminMode())return toast('Solo el administrador puede dar de alta clientes.','error');modalNewClient();break;
   case 'new-payment':modalNewPayment(id||'');break;
@@ -1627,11 +1677,11 @@ function handleAction(button){
   case 'close-modal':closeModal();break;
   case 'map-focus':focusMap(id);break;
   case 'map-center':if(state.map){const pts=data.collectors.filter(c=>c.hasLocation!==false&&Number.isFinite(Number(c.lat))&&Number.isFinite(Number(c.lng))).map(c=>[c.lat,c.lng]);if(pts.length)state.map.fitBounds(pts,{padding:[45,45],maxZoom:13});else toast('No hay ubicaciones registradas en el mapa.','warning');}else toast('Vista del mapa ilustrativo.','warning');break;
-  case 'collector-filter':state.collectorFilter=value;render();break;
-  case 'client-filter':state.clientFilter=value;state.clientVisibleCount=80;render();break;
+  case 'collector-filter':state.collectorFilter=value;updateSegment(action,value,updateCollectorCards);break;
+  case 'client-filter':state.clientFilter=value;state.clientVisibleCount=80;updateSegment(action,value,updateClientRows);break;
   case 'load-more-clients':state.clientVisibleCount=(state.clientVisibleCount||80)+80;updateClientRows();break;
   case 'gps-filter':state.gpsFilter=value;state.gpsFocus=null;render();break;
-  case 'activity-filter':state.activityType=value;render();break;
+  case 'activity-filter':state.activityType=value;updateSegment(action,value,updateActivityRows);break;
   case 'report-days':state.reportDays=Math.max(7,Math.min(30,Number(value)||7));render();break;
   case 'cash-today':state.cashDate=today();render();break;
   case 'export-cash':if(!isAdminMode())return toast('Solo el administrador puede consultar los cortes globales.','error');exportTransactions(txOn(state.cashDate,state.cashCollector),`Meza_Corte_${state.cashDate}.csv`);break;
@@ -1722,7 +1772,7 @@ function boot(){
  window.addEventListener('load',()=>{if(state.view==='gps')initMap();});
  window.addEventListener('resize',()=>{if(state.map)setTimeout(()=>state.map?.invalidateSize(),130);});
 }
-function updateActivityRows(){const el=$('#activityRows');if(el)el.innerHTML=activityRows();const c=$('#activityCount');if(c)c.textContent=`${filteredActivities().length} resultados`;}
+function updateActivityRows(){const list=filteredActivities(),el=$('#activityRows');if(el)el.innerHTML=activityRows(list);const c=$('#activityCount');if(c)c.textContent=`${list.length} resultados`;}
 
 window.MezaApp={
  applyRemoteData(remoteData,role,uid){
