@@ -473,8 +473,10 @@ const THEME_STORE = 'novedadesMeza360_theme';
 const $ = (q,root=document) => root.querySelector(q);
 const $$ = (q,root=document) => Array.from(root.querySelectorAll(q));
 const esc = value => String(value ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-const fmt = value => new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN',maximumFractionDigits:2}).format(Number(value)||0);
-const asInt = value => new Intl.NumberFormat('es-MX',{maximumFractionDigits:0}).format(Number(value)||0);
+const mxnFormatter=new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN',maximumFractionDigits:2});
+const integerFormatter=new Intl.NumberFormat('es-MX',{maximumFractionDigits:0});
+const fmt = value => mxnFormatter.format(Number(value)||0);
+const asInt = value => integerFormatter.format(Number(value)||0);
 const pad = n => String(n).padStart(2,'0');
 const isoDate = (d=new Date()) => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const dayOffset = offset => {const d = new Date(); d.setHours(12,0,0,0);d.setDate(d.getDate()+offset);return isoDate(d);};
@@ -676,10 +678,17 @@ const periodCollected = (collectorId='all',period='7') => periodTransactions(col
 const periodLabel = period => period==='all'?'Histórico':period==='1'?'Hoy':`${period} días`;
 const latestCollectorActivity = id => allActivities().find(a=>a.collectorId===id)||null;
 const clientCount = (id,activeOnly=true) => data.clients.filter(c=>c.collectorId===id&&!c.deleted&&(!activeOnly||!c.archived)).length;
-const allActivities = () => [
+let activityIndex={txSource:null,txLength:-1,auditSource:null,auditLength:-1,entries:[]};
+const allActivities=()=>{
+ const tx=data.tx||[],audit=data.audit||[];
+ if(activityIndex.txSource===tx&&activityIndex.txLength===tx.length&&activityIndex.auditSource===audit&&activityIndex.auditLength===audit.length)return activityIndex.entries;
+ const entries=[
   ...allTx().map(t=>({id:t.id,at:t.at,collectorId:t.collectorId,clientId:t.clientId,action:t.type==='initial'?'enganche':t.type==='charge'?'cargo':'abono',detail:t.note,amount:t.type==='charge'?null:t.amount,method:t.method,txId:t.id})),
-  ...data.audit.map(a=>({...a,amount:null}))
-].sort((a,b)=>b.at.localeCompare(a.at));
+  ...audit.map(a=>({...a,amount:null}))
+ ].sort((a,b)=>b.at.localeCompare(a.at));
+ activityIndex={txSource:tx,txLength:tx.length,auditSource:audit,auditLength:audit.length,entries};
+ return entries;
+};
 const activityName = a=>({abono:'Abono registrado',enganche:'Enganche recibido',cargo:'Cargo / compra adicional',visita:'Visita al cliente',sesion:'Inicio de sesión',nota:'Nota registrada',acceso:'Cambio de acceso',tarea:'Agenda operativa',reasignacion:'Cambio de responsable'})[a]||'Movimiento';
 const activityIcon = a=>({abono:'wallet',enganche:'coins',cargo:'receipt',visita:'map-pin',sesion:'user-round-check',nota:'file-text',acceso:'shield-check',tarea:'clipboard-list',reasignacion:'route'})[a]||'activity';
 const colorAv = c => c?.color||'#987253';
