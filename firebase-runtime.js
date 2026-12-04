@@ -144,7 +144,7 @@ async function loadCollectorData(uid){
     }));
     for(const item of batch.filter(Boolean)){
       clients.push(mapClient(item.owner,item.cid,item.val,{}));
-      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[RAMON_EMAIL]:RAMON_UID,[EDGAR_EMAIL]:EDGAR_UID}));
+      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[RAMON_EMAIL]:EDGAR_UID,[EDGAR_EMAIL]:EDGAR_UID}));
     }
   }
   const [taskSnap,activitySnap,brandSnap]=await Promise.all([get(rootRef(`users/${uid}/tasks`)),get(rootRef(`users/${uid}/activity`)),get(rootRef('publicConfig/brand'))]);
@@ -174,7 +174,7 @@ async function activateUser(user){
   const remote=role==='admin'?await loadAdminData():await loadCollectorData(uid);
   isAuthenticated=true;ownerUid=role==='admin'?EDGAR_UID:uid;
   locationSharing=!!remote.collectors.find(c=>c.id===uid)?.locationSharing;window.MezaFirebase.locationSharing=locationSharing;
-  window.MezaFirebase.isAuthenticated=true;window.MezaFirebase.role=role;window.MezaFirebase.uid=uid;window.MezaFirebase.ownerUid=ownerUid;window.MezaFirebase.pinConfigured=false;
+  window.MezaFirebase.pinConfigured=false;
   await refreshPinStatus();
   baseline=clone(remote);
   window.MezaApp?.applyRemoteData(remote,role,uid);
