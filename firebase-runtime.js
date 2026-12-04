@@ -1,6 +1,6 @@
 import { firebaseConfig } from './firebase-config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult, setPersistence, inMemoryPersistence } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getDatabase, ref, get, set, update, onValue, runTransaction } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js';
 
 const PROJECT='novedades-meza-control-360';
@@ -25,7 +25,8 @@ const safeNum=x=>Number.isFinite(Number(x))?Number(x):0;
 const hashColor=str=>{let h=0;for(const ch of String(str))h=(h*31+ch.charCodeAt(0))>>>0;const palette=['#b98758','#648f8a','#8c82b5','#8b9a69','#b66c5d'];return palette[h%palette.length];};
 const configReady=!!(firebaseConfig?.apiKey&&!String(firebaseConfig.apiKey).startsWith('PEGA_')&&firebaseConfig.projectId===PROJECT&&firebaseConfig.authDomain==='novedades-meza-control-360.firebaseapp.com'&&firebaseConfig.databaseURL===DB_URL&&firebaseConfig.appId&&!String(firebaseConfig.appId).startsWith('PEGA_'));
 let app=null,auth=null,db=null,currentUser=null,currentRole=null,ownerUid=EDGAR_UID;
-let isAuthenticated=false,pinConfigured=false,locationSharing=false,locationWatch=null,authFailureMessage='';
+let isAuthenticated=false,pinConfigured=false,locationSharing=false,locationWatch=null;
+let authReady=false,loginInProgress=false,logoutInProgress=false,sessionEpoch=0;
 let baseline=null,saveChain=Promise.resolve(),unsubs=[],activeClientUnsubs=new Map(),localWriteInProgress=0;
 let realtimeTimer=null,realtimePending=false,realtimeInFlight=false,realtimeEpoch=0,queuedWrites=0,writeVersion=0,latestAdminSnapshot=null,latestBrand;
 const REALTIME_BATCH_MS=250;
@@ -155,32 +156,32 @@ async function loadCollectorData(uid){
   const result={collectors:[collector],clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit:Object.entries(activitySnap.val()||{}).map(([id,a])=>({id,collectorId:uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null})),tasks:Object.entries(taskSnap.val()||{}).map(([id,t])=>({id,collectorId:uid,...t})),meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador',...(brandSnap.val()||{})},security:{pinConfigured:false}}};
   return result;
 }
-async function refreshPinStatus(){
-  if(currentRole!=='admin'){pinConfigured=false;return;}
-  const snap=await get(rootRef(`users/${EDGAR_UID}/settings`));
-  const s=snap.val()||{};pinConfigured=!!(s.securityPinSalt&&s.securityPinHash);
-  window.MezaFirebase.pinConfigured=pinConfigured;
-  window.MezaApp?.setPinConfigured(pinConfigured);
+// Only a successful password submission for this page can activate the application.
+function assertLoginAttempt(user,attempt){
+  if(attempt!==sessionEpoch||!loginInProgress||logoutInProgress||auth?.currentUser?.uid!==user.uid)
+    throw new Error('La sesión cambió durante la validación. Vuelve a iniciar sesión.');
 }
-async function activateUser(user){
-  currentUser=user;
+async function activateUser(user,attempt){
+  assertLoginAttempt(user,attempt);
   if(user.uid===RAMON_UID)throw new Error('Esta cuenta fue deshabilitada. Toda la cartera y operación quedó consolidada bajo Edgar.');
   const token=await getIdTokenResult(user,true);
+  assertLoginAttempt(user,attempt);
   const role=token.claims?.role;
   if(!['admin','collector'].includes(role))throw new Error('Tu cuenta todavía no tiene un rol autorizado. El administrador debe ejecutar el configurador de cuentas.');
-  currentRole=role;
   const uid=user.uid;
   const profileSnap=await get(rootRef(`users/${uid}/profile`));
+  assertLoginAttempt(user,attempt);
   const profile=profileSnap.val()||{};
   if(profile.accessStatus!=='active'||profile.accountDeleted===true)throw new Error('Tu acceso está suspendido o no está habilitado. Contacta al administrador.');
   if(role==='admin'&&uid!==EDGAR_UID)throw new Error('El rol administrador no corresponde al UID principal configurado.');
   if(role==='collector'&&uid===EDGAR_UID)throw new Error('El UID principal debe usar el rol administrador.');
+  currentUser=user;currentRole=role;
   const remote=role==='admin'?await loadAdminData():await loadCollectorData(uid);
-  isAuthenticated=true;ownerUid=role==='admin'?EDGAR_UID:uid;
-  locationSharing=!!remote.collectors.find(c=>c.id===uid)?.locationSharing;window.MezaFirebase.locationSharing=locationSharing;
-  window.MezaFirebase.pinConfigured=false;
-  await refreshPinStatus();
-  baseline=clone(remote);
+  assertLoginAttempt(user,attempt);
+  ownerUid=role==='admin'?EDGAR_UID:uid;
+  locationSharing=!!remote.collectors.find(c=>c.id===uid)?.locationSharing;
+  pinConfigured=role==='admin'&&!!remote.meta?.security?.pinConfigured;
+  baseline=clone(remote);isAuthenticated=true;
   window.MezaApp?.applyRemoteData(remote,role,uid);
   window.MezaApp?.setGateVisible(false);
   status('FIREBASE EN LÍNEA',true);
@@ -206,21 +207,21 @@ function sameRemoteData(a,b){
   return JSON.stringify(a.meta?.brand)===JSON.stringify(b.meta?.brand)&&JSON.stringify(a.meta?.security)===JSON.stringify(b.meta?.security);
 }
 function scheduleRealtimeRefresh(){
-  if(!isAuthenticated||!currentUser)return;
+  if(!isAuthenticated||!currentUser||logoutInProgress)return;
   realtimePending=true;
   if(realtimeTimer!==null||realtimeInFlight||localWriteInProgress||queuedWrites)return;
   const epoch=realtimeEpoch;
   realtimeTimer=setTimeout(()=>{if(epoch!==realtimeEpoch)return;realtimeTimer=null;void flushRealtimeRefresh(epoch);},REALTIME_BATCH_MS);
 }
 async function flushRealtimeRefresh(epoch=realtimeEpoch){
-  if(epoch!==realtimeEpoch||!realtimePending||!isAuthenticated||!currentUser||realtimeInFlight||localWriteInProgress||queuedWrites)return;
+  if(epoch!==realtimeEpoch||!realtimePending||!isAuthenticated||!currentUser||logoutInProgress||realtimeInFlight||localWriteInProgress||queuedWrites)return;
   realtimePending=false;realtimeInFlight=true;
   const uid=currentUser.uid,role=currentRole,version=writeVersion;
   try{
     const fresh=role==='admin'&&latestAdminSnapshot
       ?adminDataFromSnapshot(latestAdminSnapshot,latestBrand===undefined?baseline?.meta?.brand:latestBrand,uid)
       :role==='admin'?await loadAdminData():await loadCollectorData(uid);
-    if(epoch!==realtimeEpoch||!isAuthenticated||currentUser?.uid!==uid||currentRole!==role)return;
+    if(epoch!==realtimeEpoch||!isAuthenticated||logoutInProgress||currentUser?.uid!==uid||currentRole!==role)return;
     if(queuedWrites||localWriteInProgress||version!==writeVersion){realtimePending=true;return;}
     pinConfigured=!!fresh.meta?.security?.pinConfigured;
     if(!sameRemoteData(baseline,fresh)){
@@ -385,13 +386,17 @@ async function persistDiff(current){
   }
   if(currentRole==='admin'&&JSON.stringify(current.meta?.brand||{})!==JSON.stringify(before.meta?.brand||{})){const brandValue=clone(current.meta.brand||{});delete brandValue.logo;await set(rootRef('publicConfig/brand'),brandValue);}
   const fresh=currentRole==='admin'?await loadAdminData():await loadCollectorData(currentUser.uid);
-  pinConfigured=!!fresh.meta?.security?.pinConfigured;baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
+  pinConfigured=!!fresh.meta?.security?.pinConfigured;baseline=clone(fresh);if(!logoutInProgress&&isAuthenticated&&currentUser)window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
   }finally{localWriteInProgress=Math.max(0,localWriteInProgress-1);}
 }
 async function queueSync(current){
-  const snapshot=clone(current);
+  if(!isAuthenticated||logoutInProgress||!currentUser)throw new Error('Inicia sesión para guardar cambios.');
+  const snapshot=clone(current),epoch=sessionEpoch;
   queuedWrites++;writeVersion++;
-  saveChain=saveChain.catch(()=>{}).then(()=>persistDiff(snapshot)).finally(()=>{
+  saveChain=saveChain.catch(()=>{}).then(()=>{
+    if(epoch!==sessionEpoch||!isAuthenticated||!currentUser)throw new Error('La sesión terminó antes de guardar.');
+    return persistDiff(snapshot);
+  }).finally(()=>{
     queuedWrites=Math.max(0,queuedWrites-1);
     if(realtimePending)scheduleRealtimeRefresh();
   });
@@ -403,20 +408,20 @@ async function derivePinHash(pin,salt){
   return Array.from(new Uint8Array(bits)).map(b=>b.toString(16).padStart(2,'0')).join('');
 }
 async function verifyAdminPin(pin){
-  if(currentRole!=='admin')return false;
+  if(!isAuthenticated||logoutInProgress||currentRole!=='admin')return false;
   const snap=await get(rootRef(`users/${EDGAR_UID}/settings`));const s=snap.val()||{};
   if(!s.securityPinSalt||!s.securityPinHash){pinConfigured=false;window.MezaFirebase.pinConfigured=false;return false;}
   return (await derivePinHash(pin,s.securityPinSalt))===s.securityPinHash;
 }
 async function setAdminPin(pin){
-  if(currentRole!=='admin')throw new Error('Solo el administrador puede configurar el PIN.');
+  if(!isAuthenticated||logoutInProgress||currentRole!=='admin')throw new Error('Solo el administrador puede configurar el PIN.');
   const bytes=crypto.getRandomValues(new Uint8Array(24));const salt=Array.from(bytes).map(b=>b.toString(16).padStart(2,'0')).join('');
   const hash=await derivePinHash(pin,salt);
   await update(rootRef(`users/${EDGAR_UID}/settings`),{securityPinSalt:salt,securityPinHash:hash,securityPinAlgorithm:'PBKDF2-SHA256',securityPinIterations:150000,securityPinUpdatedAt:new Date().toISOString(),securityPinUpdatedBy:currentUser.email});
   pinConfigured=true;window.MezaFirebase.pinConfigured=true;window.MezaApp?.setPinConfigured(true);
 }
 async function startLocationShare(){
-  if(currentRole!=='collector')throw new Error('Solo una cuenta de cobrador puede compartir su ubicación.');
+  if(!isAuthenticated||logoutInProgress||currentRole!=='collector')throw new Error('Solo una cuenta de cobrador puede compartir su ubicación.');
   if(!navigator.geolocation)throw new Error('Este dispositivo no ofrece geolocalización.');
   if(locationWatch!==null)return;
   locationSharing=true;window.MezaFirebase.locationSharing=true;
@@ -433,12 +438,71 @@ async function stopLocationShare(){
   if(currentUser&&currentRole==='collector')await update(rootRef(`users/${currentUser.uid}/location`),{sharing:false,stoppedAt:new Date().toISOString()});
   toast('Compartición de ubicación detenida.','success');
 }
+function clearPassword(){const field=$('#firebaseLoginPassword');if(field)field.value='';}
+function resetClientSession(message){
+  isAuthenticated=false;sessionEpoch++;stopRealtime();
+  if(locationWatch!==null){try{navigator.geolocation?.clearWatch(locationWatch);}catch{}locationWatch=null;}
+  currentUser=null;currentRole=null;ownerUid=EDGAR_UID;baseline=null;pinConfigured=false;locationSharing=false;
+  showGate(message);window.MezaApp?.clearSessionData?.();clearPassword();
+}
 async function logout(){
-  try{if(locationWatch!==null)await stopLocationShare();await signOut(auth);}catch(e){toast('No se pudo cerrar la sesión: '+e.message,'error');}
+  if(logoutInProgress)return;
+  logoutInProgress=true;authReady=false;
+  showGate('Cerrando sesión de forma segura…');setBusy(true);stopRealtime();
+  let message='Sesión cerrada. Ingresa correo y contraseña para volver a entrar.';
+  try{
+    try{await saveChain;}catch(e){message='Sesión cerrada. Un cambio no pudo sincronizarse; verifica los movimientos al volver a entrar.';}
+    if(locationWatch!==null){try{await Promise.race([stopLocationShare(),new Promise(resolve=>setTimeout(resolve,1500))]);}catch{}}
+    resetClientSession(message);
+    if(auth)await signOut(auth);
+    authReady=true;status('SESIÓN CERRADA',false);
+  }catch(e){
+    resetClientSession('El acceso está bloqueado. Recarga la página para finalizar el cierre de sesión.');
+    status('SESIÓN CERRADA',false);
+  }finally{logoutInProgress=false;setBusy(!authReady);}
 }
 function showGate(message){window.MezaApp?.setGateVisible(true);window.MezaApp?.setGateMessage(message);}
-function showApp(){window.MezaApp?.setGateVisible(false);}
-function setBusy(busy){const button=$('#firebaseLoginButton');if(button){button.disabled=busy;button.textContent=busy?'Validando…':'Iniciar sesión';}}
+function setBusy(busy){
+  const button=$('#firebaseLoginButton');if(button){button.disabled=busy;button.textContent=busy?'Validando…':'Iniciar sesión';}
+  const reset=$('#firebaseResetButton');if(reset)reset.disabled=busy;
+}
+async function prepareAuthentication(){
+  authReady=false;setBusy(true);showGate('Preparando acceso seguro. Se solicitará tu contraseña.');
+  try{
+    await auth.authStateReady();
+    await setPersistence(auth,inMemoryPersistence);
+    if(auth.currentUser)await signOut(auth);
+    resetClientSession('Ingresa tu correo y contraseña para abrir tu cartera.');
+    // Observers may invalidate a session; they never grant access.
+    onAuthStateChanged(auth,user=>{
+      if(logoutInProgress||loginInProgress)return;
+      if(isAuthenticated&&user?.uid===currentUser?.uid)return;
+      if(user){void logout();return;}
+      if(isAuthenticated){resetClientSession('Tu sesión terminó. Vuelve a iniciar sesión.');status('SESIÓN CERRADA',false);}
+    });
+    authReady=true;status('SESIÓN CERRADA',false);setBusy(false);
+  }catch(e){
+    resetClientSession('No se pudo preparar el acceso seguro. Recarga la página e inténtalo de nuevo.');
+    status('ERROR DE AUTENTICACIÓN',false);setBusy(true);
+  }
+}
+async function submitLogin(event){
+  event.preventDefault();
+  if(!authReady||!auth||loginInProgress||logoutInProgress||isAuthenticated)return;
+  if(queuedWrites||localWriteInProgress){showGate('Aún se está finalizando la sesión anterior. Inténtalo nuevamente.');return;}
+  const email=$('#firebaseLoginEmail')?.value.trim()||'',password=$('#firebaseLoginPassword')?.value||'';
+  if(!email||!password)return showGate('Escribe correo y contraseña.');
+  loginInProgress=true;const attempt=++sessionEpoch;
+  setBusy(true);showGate('Verificando cuenta y contraseña…');
+  try{
+    const credential=await signInWithEmailAndPassword(auth,email,password);
+    clearPassword();assertLoginAttempt(credential.user,attempt);
+    showGate('Cargando cartera y permisos…');await activateUser(credential.user,attempt);
+  }catch(e){
+    resetClientSession(friendlyAuthError(e));status('ACCESO NO AUTORIZADO',false);
+    try{if(auth.currentUser)await signOut(auth);}catch{authReady=false;showGate('El acceso está bloqueado. Recarga la página e inténtalo de nuevo.');}
+  }finally{clearPassword();loginInProgress=false;setBusy(!authReady);}
+}
 function friendlyAuthError(error){
   const code=error?.code||'';
   const messages={
@@ -455,34 +519,27 @@ function friendlyAuthError(error){
 }
 
 
-window.MezaFirebase={get isAuthenticated(){return isAuthenticated;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
 
 window.MezaApp?.setLoginLogo();
+setBusy(true);
 if(!configReady){showGate('Falta completar firebase-config.js con la configuración de la aplicación web de Firebase.');status('CONFIGURACIÓN PENDIENTE',false);}
 else{
-  try{app=initializeApp(firebaseConfig);auth=getAuth(app);db=getDatabase(app);}
+  try{app=initializeApp(firebaseConfig);auth=getAuth(app);db=getDatabase(app);void prepareAuthentication();}
   catch(e){showGate('No se pudo inicializar Firebase: '+e.message);status('ERROR FIREBASE',false);}
 }
-
-$('#firebaseLoginForm')?.addEventListener('submit',async event=>{
-  event.preventDefault();if(!configReady||!auth)return showGate('Completa primero firebase-config.js.');
-  const email=$('#firebaseLoginEmail')?.value.trim()||'',password=$('#firebaseLoginPassword')?.value||'';
-  if(!email||!password)return showGate('Escribe correo y contraseña.');
-  setBusy(true);showGate('Verificando cuenta y permisos…');
-  try{await signInWithEmailAndPassword(auth,email,password);}
-  catch(e){showGate(friendlyAuthError(e));setBusy(false);}
-});
+$('#firebaseLoginForm')?.addEventListener('submit',submitLogin);
 $('#firebaseResetButton')?.addEventListener('click',async()=>{
+  if(!authReady||loginInProgress||logoutInProgress||!auth)return;
   const email=$('#firebaseLoginEmail')?.value.trim()||'';if(!email)return showGate('Escribe primero tu correo para enviar el enlace.');
   try{await sendPasswordResetEmail(auth,email);showGate('Si la cuenta existe, Firebase enviará un enlace para restablecer la contraseña.');}
   catch(e){showGate(friendlyAuthError(e));}
 });
 
-if(configReady&&auth){
- onAuthStateChanged(auth,async user=>{
-  if(!user){stopRealtime();isAuthenticated=false;currentUser=null;currentRole=null;const message=authFailureMessage||'Inicia sesión para abrir tu cartera.';authFailureMessage='';showGate(message);status('SESIÓN CERRADA',false);setBusy(false);return;}
-  authFailureMessage='';showGate('Cargando cartera y permisos…');setBusy(true);
-  try{await activateUser(user);setBusy(false);}
-  catch(e){stopRealtime();isAuthenticated=false;currentUser=null;currentRole=null;authFailureMessage=e.message||'No fue posible validar la cuenta.';showGate(authFailureMessage);status('ACCESO NO AUTORIZADO',false);setBusy(false);await signOut(auth);}
- });
-}
+// Do not restore an unlocked screen from the browser's back/forward cache.
+window.addEventListener('pagehide',event=>{
+  if(event.persisted){authReady=false;showGate('Verificación de sesión requerida.');setBusy(true);}
+});
+window.addEventListener('pageshow',event=>{
+  if(event.persisted){showGate('Verificación de sesión requerida.');window.location.reload();}
+});
