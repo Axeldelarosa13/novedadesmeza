@@ -1,0 +1,90 @@
+// Pruebas locales de interfaz sin credenciales, red ni escrituras a Firebase.
+(function runSmokeTests() {
+ const fs=require('node:fs');
+ const vm=require('node:vm');
+ const assert=require('node:assert/strict');
+ const path=require('node:path');
+ const root=path.resolve(__dirname,'..');
+ const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
+ const runtime=fs.readFileSync(path.join(root,'firebase-runtime.js'),'utf8');
+ const config=fs.readFileSync(path.join(root,'firebase-config.js'),'utf8');
+ const inline=html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+ assert.ok(inline,'No se encontró el script principal del HTML.');
+ assert.ok(/export const firebaseConfig/.test(config),'Configuración Firebase ausente.');
+ assert.ok(/onAuthStateChanged/.test(runtime),'El runtime no incluye Authentication.');
+ assert.ok(!/simulación local|modo demo/i.test(inline),'Se encontraron mensajes del modo demostración.');
+ for(const helper of ['btn','barChart','filteredCollectors','applyBranding']){
+  assert.ok(new RegExp(`(?:const|function)\\s+${helper}\\s*(?:=|\\()`).test(inline),`Falta la función ${helper}.`);
+ }
+ new vm.Script(inline,{filename:'index.html:inline'});
+ const marker="if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();";
+ assert.ok(inline.includes(marker),'No se encontró el arranque controlado para pruebas.');
+ const injected=inline.replace(marker,"window.__qa={setData(value){data=value;ensureDataShape();},setState(value){Object.assign(state,value);},render,barChart,filteredCollectors,applyBranding};\n"+marker);
+ const elements=new Map();
+ function element(){
+  return {
+   innerHTML:'',textContent:'',src:'',title:'',value:'',disabled:false,style:{},
+   dataset:{},classList:{add(){},remove(){},toggle(){return false;},contains(){return false;}},
+   focus(){},remove(){},setAttribute(){},getAttribute(){return '';},
+   querySelector(){return null;},querySelectorAll(){return []},
+   addEventListener(){},appendChild(){},scrollIntoView(){},select(){},
+   getBoundingClientRect(){return {width:900,height:600,top:0,left:0}}
+  };
+ }
+ const document={
+  readyState:'loading',title:'',documentElement:{dataset:{theme:'light'}},
+  body:{style:{},classList:{toggle(){return false;}}},
+  addEventListener(){},createElement:element,
+  querySelector(selector){
+   if(!elements.has(selector))elements.set(selector,element());
+   return elements.get(selector);
+  },
+  querySelectorAll(){return []}
+ };
+ const window={
+  MezaFirebase:{isAuthenticated:true,pinConfigured:false,locationSharing:false},
+  scrollTo(){},addEventListener(){},location:{href:'https://example.invalid/'}
+ };
+ const sandbox={window,document,console,setTimeout(){return 0;},setInterval(){return 0;},
+   clearTimeout(){},clearInterval(){},navigator:{},location:window.location};
+ vm.createContext(sandbox);
+ vm.runInContext(injected,sandbox,{filename:'index.html:inline',timeout:10000});
+ const qa=window.__qa;
+ assert.ok(qa,'No se expusieron las funciones de prueba.');
+ const d=new Date(),pad=n=>String(n).padStart(2,'0');
+ const today=`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+ const collector={id:'test-collector',name:'Cobrador de prueba',email:'test@example.invalid',
+  role:'Cobrador',access:'active',gps:'offline',lastSeenMin:0,hasLocation:false,lat:null,lng:null,
+  route:'Ruta uno',zone:'Sin ubicación',shift:'Matutino',phone:'',color:'#957152'};
+ const client={id:'test-client',name:'Cliente de prueba',folio:'TEST-001',item:'Sala',
+  total:1000,down:100,weekly:100,collectorId:collector.id,address:'Sin dirección',
+  createdAt:today,archived:false,deleted:false,notes:'',phone:''};
+ const tx={id:'test-tx',clientId:client.id,collectorId:collector.id,type:'payment',
+  amount:100,at:today+'T12:00:00',method:'efectivo',note:''};
+ qa.setData({collectors:[collector],clients:[client],tx:[tx],tasks:[],audit:[],
+  meta:{version:5,created:Date.now(),brand:{name:'Novedades Meza',tag:'CONTROL 360',
+   tagline:'Panel de cobranza',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}});
+ const adminViews=['dashboard','operations','clients','cash','collectors','collectorProfile','gps','activity','reports','settings'];
+ for(const view of adminViews){
+  qa.setState({roleMode:'admin',activeCollectorId:'edgar-test',view,
+   collectorId:collector.id});
+  assert.doesNotThrow(()=>qa.render(),`Fallo renderizando vista ${view}.`);
+ }
+ const collectorViews=['dashboard','operations','clients'];
+ for(const view of collectorViews){
+  qa.setState({roleMode:'collector',activeCollectorId:collector.id,view});
+  assert.doesNotThrow(()=>qa.render(),`Fallo en vista de cobrador ${view}.`);
+ }
+ qa.setState({collectorFilter:'all',collectorSearch:'',collectorSort:'name'});
+ assert.equal(qa.filteredCollectors().length,1,'La lista de cobradores no responde.');
+ qa.setState({collectorFilter:'gps'});
+ assert.equal(qa.filteredCollectors().length,0,'El filtro GPS no responde.');
+ qa.setState({collectorFilter:'all'});
+ assert.ok(qa.barChart(7).includes('chart-bar'),'El gráfico de pagos no se genera.');
+ qa.applyBranding();
+ assert.equal(elements.get('#brandTagSide').textContent,'CONTROL 360','No se aplicó el branding.');
+ console.log('CONTROL360_UI_SMOKE_TESTS_PASSED');
+ console.log(`Pantallas administrador: ${adminViews.length}; cobrador: ${collectorViews.length}`);
+ console.log('Funciones comprobadas: btn, barChart, filteredCollectors, applyBranding');
+ console.log('Solo datos de prueba en memoria. Firebase NO modificado.');
+})();
