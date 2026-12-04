@@ -19,7 +19,7 @@
  new vm.Script(inline,{filename:'index.html:inline'});
  const marker="if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();";
  assert.ok(inline.includes(marker),'No se encontró el arranque controlado para pruebas.');
- const injected=inline.replace(marker,"window.__qa={setData(value){data=value;ensureDataShape();},setState(value){Object.assign(state,value);},render,barChart,filteredCollectors,applyBranding};\n"+marker);
+ const injected=inline.replace(marker,"window.__qa={setData(value){data=value;ensureDataShape();},setState(value){Object.assign(state,value);},render,barChart,filteredCollectors,applyBranding,paid,lastPayment,allTx,allActivities,clientStatus};\n"+marker);
  const elements=new Map();
  function element(){
   return {
@@ -83,6 +83,37 @@
  assert.ok(qa.barChart(7).includes('chart-bar'),'El gráfico de pagos no se genera.');
  qa.applyBranding();
  assert.equal(elements.get('#brandTagSide').textContent,'CONTROL 360','No se aplicó el branding.');
+ // Regression: 515 clients / 4834 transactions, never connect to the real database.
+ const manyClients=Array.from({length:515},(_,i)=>({
+  ...client,id:'synthetic-'+i,folio:'TEST-'+String(i+1),name:'Cliente '+i,
+  total:5000,down:0,collectorId:collector.id,archived:false,deleted:false
+ }));
+ const manyTx=Array.from({length:4834},(_,i)=>({
+  id:'synthetic-tx-'+i,clientId:manyClients[i%515].id,collectorId:collector.id,
+  type:i%7===0?'charge':'payment',amount:i%7===0?5000:125,
+  at:today+'T12:00:00',method:'efectivo'
+ }));
+ qa.setData({collectors:[collector],clients:manyClients,tx:manyTx,audit:[],tasks:[],
+  meta:{version:5,created:Date.now(),brand:{name:'Novedades Meza',tag:'CONTROL 360',
+   tagline:'Cobranza',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}});
+ qa.setState({view:'clients',roleMode:'admin',activeCollectorId:'edgar-test',
+  clientFilter:'all',searchClient:'',clientCollectorSearch:'all',clientVisibleCount:80});
+ const startedAt=Date.now();
+ qa.render();
+ const renderMs=Date.now()-startedAt;
+ assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,80,'La página inicial debe mostrar 80 clientes.');
+ assert.match(elements.get('#clientsPagination').innerHTML,/Mostrando 80 de 515 clientes/,'La paginación debe indicar el total.');
+ qa.setState({clientVisibleCount:160});
+ qa.render();
+ assert.equal((elements.get('#clientsRows').innerHTML.match(/data-action="client-detail"/g)||[]).length,160,'Mostrar más debe cargar 160 clientes.');
+ const firstId=manyClients[0].id;
+ const previousPaid=qa.paid(firstId);
+ const originalTxCount=qa.allTx().length;
+ manyTx.push({id:'new-payment-check',clientId:firstId,collectorId:collector.id,type:'payment',amount:50,at:today+'T14:00:00'});
+ assert.equal(qa.paid(firstId),previousPaid+50,'La caché de abonos debe actualizarse tras un nuevo pago.');
+ assert.equal(qa.allTx().length,originalTxCount+1,'El historial debe conservar los movimientos y el nuevo abono.');
+ assert.equal(qa.allActivities().length,4835,'La bitácora debe actualizarse al agregarse movimientos.');
+ console.log('CONTROL360_LARGE_LEDGER_TESTS_PASSED: '+renderMs+' ms para 80 filas con 515 clientes y 4834 movimientos; paginación y cambios de saldo OK.');
  console.log('CONTROL360_UI_SMOKE_TESTS_PASSED');
  console.log(`Pantallas administrador: ${adminViews.length}; cobrador: ${collectorViews.length}`);
  console.log('Funciones comprobadas: btn, barChart, filteredCollectors, applyBranding');
