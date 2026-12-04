@@ -26,7 +26,9 @@ const hashColor=str=>{let h=0;for(const ch of String(str))h=(h*31+ch.charCodeAt(
 const configReady=!!(firebaseConfig?.apiKey&&!String(firebaseConfig.apiKey).startsWith('PEGA_')&&firebaseConfig.projectId===PROJECT&&firebaseConfig.authDomain==='novedades-meza-control-360.firebaseapp.com'&&firebaseConfig.databaseURL===DB_URL&&firebaseConfig.appId&&!String(firebaseConfig.appId).startsWith('PEGA_'));
 let app=null,auth=null,db=null,currentUser=null,currentRole=null,ownerUid=EDGAR_UID;
 let isAuthenticated=false,pinConfigured=false,locationSharing=false,locationWatch=null,authFailureMessage='';
-let baseline=null,saveChain=Promise.resolve(),unsubs=[],activeClientUnsubs=[],localWriteInProgress=0;
+let baseline=null,saveChain=Promise.resolve(),unsubs=[],activeClientUnsubs=new Map(),localWriteInProgress=0;
+let realtimeTimer=null,realtimePending=false,realtimeInFlight=false,realtimeEpoch=0,queuedWrites=0,writeVersion=0,latestAdminSnapshot=null,latestBrand;
+const REALTIME_BATCH_MS=250;
 const rootRef=path=>ref(db,`${ROOT}/${path}`);
 const setGate=(msg)=>{window.MezaApp?.setGateVisible(true);window.MezaApp?.setGateMessage(msg);};
 const status=(label,ok=true)=>window.MezaApp?.setConnection(label,ok);
@@ -119,13 +121,15 @@ function buildData(users,role,uid){
   return {collectors,clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit,tasks,meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}};
 }
 async function loadAdminData(){
-  const snap=await get(rootRef('users'));
+  const [snap,brandSnap]=await Promise.all([get(rootRef('users')),get(rootRef('publicConfig/brand'))]);
+  return adminDataFromSnapshot(snap,brandSnap.val(),currentUser.uid);
+}
+function adminDataFromSnapshot(snap,brandValue,uid){
   const users=snap.val()||{};
-  const result=buildData(users,'admin',currentUser.uid);
-  const brandSnap=await get(rootRef('publicConfig/brand'));if(brandSnap.exists())result.meta.brand={...result.meta.brand,...brandSnap.val()};
+  const result=buildData(users,'admin',uid);
+  if(brandValue)result.meta.brand={...result.meta.brand,...brandValue};
   const settings=users[EDGAR_UID]?.settings||{};
-  pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);
-  result.meta.security.pinConfigured=pinConfigured;
+  result.meta.security.pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);
   return result;
 }
 async function loadCollectorData(uid){
@@ -185,37 +189,82 @@ async function activateUser(user){
   if(role==='collector')window.MezaApp?.notify('Sesión de cobrador iniciada. Solo puedes consultar tu cartera y registrar cobros.','success');
   else window.MezaApp?.notify('Sesión de administrador iniciada. Cartera histórica sincronizada.','success');
 }
-function subscribeRealtime(){
+// Batch bursts of initial client callbacks instead of reloading the portfolio per callback.
+function stopRealtime(){
+  realtimeEpoch++;
+  if(realtimeTimer!==null)clearTimeout(realtimeTimer);
+  realtimeTimer=null;realtimePending=false;realtimeInFlight=false;
+  latestAdminSnapshot=null;latestBrand=undefined;
   unsubs.forEach(fn=>{try{fn();}catch{}});unsubs=[];
-  activeClientUnsubs.forEach(fn=>{try{fn();}catch{}});activeClientUnsubs=[];
-  if(currentRole==='admin'){
-    const unsub=onValue(rootRef('users'),async snap=>{
-      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
-      const users=snap.val()||{};const fresh=buildData(users,'admin',currentUser.uid);const brandSnap=await get(rootRef('publicConfig/brand'));if(brandSnap.exists())fresh.meta.brand={...fresh.meta.brand,...brandSnap.val()};
-      const settings=users[EDGAR_UID]?.settings||{};pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);fresh.meta.security.pinConfigured=pinConfigured;
-      baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'admin',currentUser.uid);
-    },err=>toast('Error de sincronización en tiempo real: '+err.message,'error'));
-    unsubs.push(unsub);
-  }else{
-    const idxRef=rootRef(`users/${currentUser.uid}/assignedClients`);
-    const unsub=onValue(idxRef,async snap=>{
-      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
-      const fresh=await loadCollectorData(currentUser.uid);baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'collector',currentUser.uid);
-      await attachCollectorClientListeners(currentUser.uid);
-    },err=>toast('No se pudo actualizar tu cartera: '+err.message,'error'));
-    unsubs.push(unsub);
+  activeClientUnsubs.forEach(fn=>{try{fn();}catch{}});activeClientUnsubs.clear();
+}
+function sameRemoteData(a,b){
+  if(!a||!b)return false;
+  for(const k of ['collectors','clients','tx','audit','tasks']){
+    if(a[k]?.length!==b[k]?.length||JSON.stringify(a[k])!==JSON.stringify(b[k]))return false;
+  }
+  return JSON.stringify(a.meta?.brand)===JSON.stringify(b.meta?.brand)&&JSON.stringify(a.meta?.security)===JSON.stringify(b.meta?.security);
+}
+function scheduleRealtimeRefresh(){
+  if(!isAuthenticated||!currentUser)return;
+  realtimePending=true;
+  if(realtimeTimer!==null||realtimeInFlight||localWriteInProgress||queuedWrites)return;
+  const epoch=realtimeEpoch;
+  realtimeTimer=setTimeout(()=>{if(epoch!==realtimeEpoch)return;realtimeTimer=null;void flushRealtimeRefresh(epoch);},REALTIME_BATCH_MS);
+}
+async function flushRealtimeRefresh(epoch=realtimeEpoch){
+  if(epoch!==realtimeEpoch||!realtimePending||!isAuthenticated||!currentUser||realtimeInFlight||localWriteInProgress||queuedWrites)return;
+  realtimePending=false;realtimeInFlight=true;
+  const uid=currentUser.uid,role=currentRole,version=writeVersion;
+  try{
+    const fresh=role==='admin'&&latestAdminSnapshot
+      ?adminDataFromSnapshot(latestAdminSnapshot,latestBrand===undefined?baseline?.meta?.brand:latestBrand,uid)
+      :role==='admin'?await loadAdminData():await loadCollectorData(uid);
+    if(epoch!==realtimeEpoch||!isAuthenticated||currentUser?.uid!==uid||currentRole!==role)return;
+    if(queuedWrites||localWriteInProgress||version!==writeVersion){realtimePending=true;return;}
+    pinConfigured=!!fresh.meta?.security?.pinConfigured;
+    if(!sameRemoteData(baseline,fresh)){
+      baseline=clone(fresh);
+      window.MezaApp?.applyRemoteData(fresh,role,uid);
+    }
+  }catch(e){
+    if(epoch===realtimeEpoch&&isAuthenticated)toast('No se pudo actualizar la cartera: '+e.message,'error');
+  }finally{
+    if(epoch===realtimeEpoch){realtimeInFlight=false;if(realtimePending)scheduleRealtimeRefresh();}
   }
 }
-async function attachCollectorClientListeners(uid){
-  activeClientUnsubs.forEach(fn=>{try{fn();}catch{}});activeClientUnsubs=[];
-  const indexSnap=await get(rootRef(`users/${uid}/assignedClients`));const index=indexSnap.val()||{};
-  for(const [cid,ownerValue] of Object.entries(index)){
-    const owner=typeof ownerValue==='string'?ownerValue:(ownerValue?.ownerUid||EDGAR_UID);
-    const unsub=onValue(rootRef(`users/${owner}/clientes/${cid}`),async()=>{
-      if(!isAuthenticated||!currentUser||localWriteInProgress)return;
-      const fresh=await loadCollectorData(uid);baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,'collector',uid);
+function subscribeRealtime(){
+  stopRealtime();
+  const uid=currentUser?.uid,epoch=realtimeEpoch;
+  const valid=()=>epoch===realtimeEpoch&&isAuthenticated&&currentUser?.uid===uid;
+  const onError=err=>{if(valid())toast('Error de sincronización en tiempo real: '+err.message,'error');};
+  const listen=(path,callback)=>unsubs.push(onValue(rootRef(path),snap=>{if(valid())callback(snap);},onError));
+  if(currentRole==='admin'){
+    listen('users',snap=>{latestAdminSnapshot=snap;scheduleRealtimeRefresh();});
+    listen('publicConfig/brand',snap=>{latestBrand=snap.val();scheduleRealtimeRefresh();});
+  }else{
+    listen('users/'+uid+'/assignedClients',snap=>{
+      attachCollectorClientListeners(uid,snap.val()||{},epoch);
+      scheduleRealtimeRefresh();
     });
-    activeClientUnsubs.push(unsub);
+  }
+}
+function attachCollectorClientListeners(uid,index,epoch=realtimeEpoch){
+  const desired=new Set();
+  for(const [cid,ownerValue] of Object.entries(index||{})){
+    const owner=typeof ownerValue==='string'?ownerValue:(ownerValue?.ownerUid||EDGAR_UID);
+    const path='users/'+owner+'/clientes/'+cid;
+    desired.add(path);
+    if(activeClientUnsubs.has(path))continue;
+    const unsub=onValue(rootRef(path),()=>{
+      if(epoch===realtimeEpoch&&isAuthenticated&&currentUser?.uid===uid)scheduleRealtimeRefresh();
+    },err=>{
+      if(epoch===realtimeEpoch&&isAuthenticated&&currentUser?.uid===uid)toast('No se pudo actualizar un cliente: '+err.message,'error');
+    });
+    activeClientUnsubs.set(path,unsub);
+  }
+  for(const [path,unsub] of activeClientUnsubs){
+    if(!desired.has(path)){try{unsub();}catch{}activeClientUnsubs.delete(path);}
   }
 }
 function movementFromTx(tx,client){
@@ -336,12 +385,16 @@ async function persistDiff(current){
   }
   if(currentRole==='admin'&&JSON.stringify(current.meta?.brand||{})!==JSON.stringify(before.meta?.brand||{})){const brandValue=clone(current.meta.brand||{});delete brandValue.logo;await set(rootRef('publicConfig/brand'),brandValue);}
   const fresh=currentRole==='admin'?await loadAdminData():await loadCollectorData(currentUser.uid);
-  baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
+  pinConfigured=!!fresh.meta?.security?.pinConfigured;baseline=clone(fresh);window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
   }finally{localWriteInProgress=Math.max(0,localWriteInProgress-1);}
 }
 async function queueSync(current){
   const snapshot=clone(current);
-  saveChain=saveChain.catch(()=>{}).then(()=>persistDiff(snapshot));
+  queuedWrites++;writeVersion++;
+  saveChain=saveChain.catch(()=>{}).then(()=>persistDiff(snapshot)).finally(()=>{
+    queuedWrites=Math.max(0,queuedWrites-1);
+    if(realtimePending)scheduleRealtimeRefresh();
+  });
   return saveChain;
 }
 async function derivePinHash(pin,salt){
@@ -427,9 +480,9 @@ $('#firebaseResetButton')?.addEventListener('click',async()=>{
 
 if(configReady&&auth){
  onAuthStateChanged(auth,async user=>{
-  if(!user){isAuthenticated=false;currentUser=null;currentRole=null;const message=authFailureMessage||'Inicia sesión para abrir tu cartera.';authFailureMessage='';showGate(message);status('SESIÓN CERRADA',false);setBusy(false);return;}
+  if(!user){stopRealtime();isAuthenticated=false;currentUser=null;currentRole=null;const message=authFailureMessage||'Inicia sesión para abrir tu cartera.';authFailureMessage='';showGate(message);status('SESIÓN CERRADA',false);setBusy(false);return;}
   authFailureMessage='';showGate('Cargando cartera y permisos…');setBusy(true);
   try{await activateUser(user);setBusy(false);}
-  catch(e){isAuthenticated=false;currentUser=null;currentRole=null;authFailureMessage=e.message||'No fue posible validar la cuenta.';showGate(authFailureMessage);status('ACCESO NO AUTORIZADO',false);setBusy(false);await signOut(auth);}
+  catch(e){stopRealtime();isAuthenticated=false;currentUser=null;currentRole=null;authFailureMessage=e.message||'No fue posible validar la cuenta.';showGate(authFailureMessage);status('ACCESO NO AUTORIZADO',false);setBusy(false);await signOut(auth);}
  });
 }
