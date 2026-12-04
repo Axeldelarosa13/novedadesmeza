@@ -88,3 +88,41 @@
  console.log('Funciones comprobadas: btn, barChart, filteredCollectors, applyBranding');
  console.log('Solo datos de prueba en memoria. Firebase NO modificado.');
 })();
+
+
+// Comprueba que boot() realmente registra los eventos y que los clicks delegados se ejecutan.
+(function runClickInteractionSmokeTest(){
+ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
+ const root=path.resolve(__dirname,'..'),html=fs.readFileSync(path.join(root,'index.html'),'utf8');
+ const inline=html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+ assert.ok(inline,'Script principal ausente para prueba de interacción.');
+ const marker="if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();";
+ const injected=inline.replace(marker,"window.__interactionQA={getView:()=>state.view};\n"+marker);
+ const handlers={},elements=new Map();
+ function makeElement(){
+  const classes=new Set();
+  return {innerHTML:'',textContent:'',src:'',title:'',value:'',disabled:false,style:{},dataset:{},
+   classList:{add(...v){v.forEach(x=>classes.add(x));},remove(...v){v.forEach(x=>classes.delete(x));},toggle(v){if(classes.has(v)){classes.delete(v);return false;}classes.add(v);return true;},contains(v){return classes.has(v);}},
+   focus(){},remove(){},setAttribute(){},getAttribute(){return '';},querySelector(){return makeElement();},querySelectorAll(){return [];},
+   addEventListener(){},appendChild(){},scrollIntoView(){},select(){},getBoundingClientRect(){return {width:900,height:600,top:0,left:0};}
+  };
+ }
+ const document={readyState:'complete',title:'',documentElement:{dataset:{theme:'light'}},body:{style:{},classList:makeElement().classList},
+  addEventListener(name,fn){(handlers[name]??=[]).push(fn);},createElement:makeElement,
+  querySelector(q){if(!elements.has(q))elements.set(q,makeElement());return elements.get(q);},querySelectorAll(){return [];}};
+ const localStorage={getItem(){return 'light';},setItem(){}};
+ const window={MezaFirebase:{isAuthenticated:true,pinConfigured:false,locationSharing:false},scrollTo(){},addEventListener(){},location:{href:'https://example.invalid/'}};
+ const sandbox={window,document,localStorage,console,setTimeout(){return 0;},setInterval(){return 0;},clearTimeout(){},clearInterval(){},navigator:{},location:window.location};
+ vm.createContext(sandbox);
+ vm.runInContext(injected,sandbox,{filename:'index.html:boot-interaction',timeout:10000});
+ const click=(handlers.click||[])[0];
+ assert.equal(typeof click,'function','boot() no registró el listener global de click.');
+ const themeButton={dataset:{action:'theme-toggle'},closest(selector){return selector==='[data-action]'?this:null;}};
+ click({target:themeButton});
+ assert.equal(document.documentElement.dataset.theme,'dark','El click de acción no ejecutó theme-toggle.');
+ const clientsButton={dataset:{view:'clients'},closest(selector){return selector==='[data-view]'?this:null;}};
+ click({target:clientsButton});
+ assert.equal(window.__interactionQA.getView(),'clients','El click de navegación no abrió Clientes.');
+ assert.equal(elements.get('#breadCurrent').textContent,'Clientes y cartera','La vista no se actualizó después del click.');
+ console.log('CONTROL360_CLICK_INTERACTION_TESTS_PASSED');
+})();
