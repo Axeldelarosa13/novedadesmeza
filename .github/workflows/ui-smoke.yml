@@ -1,0 +1,26 @@
+name: Control 360 - pruebas de interfaz
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validar sintaxis Firebase
+        run: node --check firebase-runtime.js && node --check firebase-config.js
+      - name: Comprobar panel y funciones
+        run: node tests/ui-smoke.cjs
