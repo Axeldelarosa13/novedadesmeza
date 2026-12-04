@@ -553,7 +553,7 @@ const makeId = prefix => `${prefix}_${Date.now().toString(36)}_${Math.floor(Math
 
 
 let data={collectors:[],clients:[],tx:[],audit:[],tasks:[],meta:{created:Date.now(),version:5,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}};
-const state={opFilter:'all',opSearch:'',opCollector:'all',opLayout:'board',view:'dashboard',collectorId:null,selectedClientIds:[],clientFilter:'all',clientCollectorSearch:'all',collectorFilter:'all',collectorSearch:'',collectorSort:'amount',collectorPeriod:'7',profilePeriod:'7',activityType:'all',searchClient:'',searchActivity:'',activityFrom:'',activityTo:'',gpsFilter:'all',gpsFocus:null,cashDate:today(),cashCollector:'all',activityCollector:'all',reportDays:7,navOpen:false,map:null,mapMarkers:{},theme:'light',roleMode:'collector',activeCollectorId:null,adminAuthorization:null};
+const state={opFilter:'all',opSearch:'',opCollector:'all',opLayout:'board',view:'dashboard',collectorId:null,selectedClientIds:[],clientVisibleCount:80,clientFilter:'all',clientCollectorSearch:'all',collectorFilter:'all',collectorSearch:'',collectorSort:'amount',collectorPeriod:'7',profilePeriod:'7',activityType:'all',searchClient:'',searchActivity:'',activityFrom:'',activityTo:'',gpsFilter:'all',gpsFocus:null,cashDate:today(),cashCollector:'all',activityCollector:'all',reportDays:7,navOpen:false,map:null,mapMarkers:{},theme:'light',roleMode:'collector',activeCollectorId:null,adminAuthorization:null};
 const defaultBrand=()=>({name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Administrador Meza',adminRole:'Administrador'});
 function isAdminMode(){return state.roleMode==='admin';}
 function currentSessionCollector(){return collector(state.activeCollectorId)||null;}
@@ -902,6 +902,7 @@ function renderClients(){
    <div class="segment">${selectedButton('all',state.clientFilter,'client-filter','Todos')}${selectedButton('active',state.clientFilter,'client-filter','Al corriente')}${selectedButton('late',state.clientFilter,'client-filter','Atrasados')}${selectedButton('paid',state.clientFilter,'client-filter','Liquidados')}${admin?selectedButton('archived',state.clientFilter,'client-filter','Archivados')+selectedButton('deleted',state.clientFilter,'client-filter','Bajas'):''}</div></div>
   ${admin?`<div class="bulk-assign-bar"><div class="bulk-assign-copy"><strong><span id="selectedClientCount">${(state.selectedClientIds||[]).length}</span> clientes seleccionados</strong><small>Selecciona uno o varios clientes y asígnalos a un cobrador en una sola operación. Se solicitará el PIN del administrador.</small></div><div class="bulk-assign-actions">${btn('Seleccionar visibles','users','select-visible-clients','btn')}${btn('Limpiar selección','x','clear-client-selection','btn ghost')}${btn('Asignar seleccionados','user-round-check','bulk-reassign-clients','btn primary','id="bulkAssignBtn" disabled')}</div></div>`:''}
   <div class="table-scroll"><table class="table" aria-label="Lista de clientes"><thead><tr>${admin?'<th class="client-select-cell"><input type="checkbox" class="client-select-checkbox" id="selectVisibleClients" aria-label="Seleccionar todos los clientes visibles"></th>':''}<th>Cliente / Folio</th><th>Cobrador</th><th>Saldo</th><th>Avance</th><th>Estado</th><th></th></tr></thead><tbody id="clientsRows"></tbody></table></div>
+  <div id="clientsPagination" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:14px" aria-live="polite"></div>
  </section>${connectionFooter()}</div>`;
 }
 function visibleClients(){
@@ -919,10 +920,15 @@ function visibleClients(){
 function updateClientRows(){
  const tbody=$('#clientsRows');if(!tbody)return;
  const list=visibleClients();
- tbody.innerHTML=list.length?list.map(c=>{
+ tbody.innerHTML=list.length?list.slice(0,state.clientVisibleCount||80).map(c=>{
   const balanceNow=balance(c),percent=Math.min(100,Math.round(paid(c.id)/c.total*100));const st=clientStatus(c);const selected=(state.selectedClientIds||[]).includes(c.id);
   return `<tr class="${selected?'client-selected':''} ${c.deleted?'deleted-row':''}">${isAdminMode()?`<td class="client-select-cell"><input type="checkbox" class="client-select-checkbox" data-client-select="${esc(c.id)}" aria-label="Seleccionar ${esc(c.name)}" ${selected?'checked':''} ${c.archived||c.deleted?'disabled':''}></td>`:''}<td><div class="who">${avatar(c.name,colorAv(collector(c.collectorId)))}<div><strong>${esc(c.name)} ${c.portfolioTag==='RAMON'?'<span class="portfolio-tag">CARTERA DE RAMÓN</span>':''}</strong><small>${esc(c.folio)} · ${esc(c.item)}</small></div></div></td><td>${esc(collector(c.collectorId)?.name||'Sin asignar')}</td><td style="font-weight:800">${fmt(balanceNow)}</td><td><div class="progress"><b style="width:${percent}%"></b></div><small style="color:var(--muted)">${percent}% pagado</small></td><td>${pill(clientStatusLabel(st),clientStatusTone(st))}</td><td><button class="table-action" data-action="client-detail" data-id="${esc(c.id)}">Ver detalle ${ico('chevron-right','sm')}</button></td></tr>`;
  }).join(''):`<tr><td colspan="${isAdminMode()?7:6}">${empty('No hay clientes para este filtro','Modifica la búsqueda para ver otros resultados.')}</td></tr>`;
+ const pagination=$('#clientsPagination');
+ if(pagination){
+  const shown=Math.min(list.length,state.clientVisibleCount||80);
+  pagination.innerHTML='<span class="small muted">Mostrando '+shown+' de '+list.length+' clientes</span>'+(shown<list.length?btn('Mostrar más clientes','chevron-right','load-more-clients','btn'):'');
+ }
  updateClientSelectionUI(list);
 }
 function updateClientSelectionUI(visibleList=visibleClients()){
@@ -1622,7 +1628,8 @@ function handleAction(button){
   case 'map-focus':focusMap(id);break;
   case 'map-center':if(state.map){const pts=data.collectors.filter(c=>c.hasLocation!==false&&Number.isFinite(Number(c.lat))&&Number.isFinite(Number(c.lng))).map(c=>[c.lat,c.lng]);if(pts.length)state.map.fitBounds(pts,{padding:[45,45],maxZoom:13});else toast('No hay ubicaciones registradas en el mapa.','warning');}else toast('Vista del mapa ilustrativo.','warning');break;
   case 'collector-filter':state.collectorFilter=value;render();break;
-  case 'client-filter':state.clientFilter=value;render();break;
+  case 'client-filter':state.clientFilter=value;state.clientVisibleCount=80;render();break;
+  case 'load-more-clients':state.clientVisibleCount=(state.clientVisibleCount||80)+80;updateClientRows();break;
   case 'gps-filter':state.gpsFilter=value;state.gpsFocus=null;render();break;
   case 'activity-filter':state.activityType=value;render();break;
   case 'report-days':state.reportDays=Math.max(7,Math.min(30,Number(value)||7));render();break;
@@ -1687,7 +1694,7 @@ function boot(){
   if(event.target.id==='selectVisibleClients'){const ids=visibleClients().filter(c=>!c.archived&&!c.deleted).map(c=>c.id);if(event.target.checked)state.selectedClientIds=[...new Set([...(state.selectedClientIds||[]),...ids])];else state.selectedClientIds=(state.selectedClientIds||[]).filter(id=>!ids.includes(id));updateClientRows();}
   if(event.target.matches?.('.client-select-checkbox[data-client-select]')){const id=event.target.dataset.clientSelect;if(event.target.checked)state.selectedClientIds=[...new Set([...(state.selectedClientIds||[]),id])];else state.selectedClientIds=(state.selectedClientIds||[]).filter(x=>x!==id);updateClientSelectionUI();event.target.closest('tr')?.classList.toggle('client-selected',event.target.checked);}
   if(event.target.matches?.('#bulkClientList input[name="clientIds"]'))updateBulkModalSelectionUI();
-  if(event.target.id==='clientCollectorFilter'){state.clientCollectorSearch=event.target.value;updateClientRows();}
+  if(event.target.id==='clientCollectorFilter'){state.clientCollectorSearch=event.target.value;state.clientVisibleCount=80;updateClientRows();}
   if(event.target.id==='activityCollector'){state.activityCollector=event.target.value;updateActivityRows();}
   if(event.target.id==='collectorSort'){state.collectorSort=event.target.value;updateCollectorCards();}
   if(event.target.id==='activityFrom'){state.activityFrom=event.target.value;updateActivityRows();}
@@ -1700,7 +1707,7 @@ function boot(){
   if(event.target.id==='opsTaskClient'){const assigned=client(event.target.value);const select=$('#opsTaskCollector');if(assigned&&select)select.value=assigned.collectorId;}
  });
  document.addEventListener('input',event=>{
-  if(event.target.id==='clientSearch'){state.searchClient=event.target.value;updateClientRows();}
+  if(event.target.id==='clientSearch'){state.searchClient=event.target.value;state.clientVisibleCount=80;updateClientRows();}
   if(event.target.id==='bulkClientSearch')filterBulkClientOptions();
   if(event.target.id==='activitySearch'){state.searchActivity=event.target.value;updateActivityRows();}
   if(event.target.id==='collectorSearch'){state.collectorSearch=event.target.value;updateCollectorCards();}
