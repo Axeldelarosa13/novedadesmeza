@@ -725,7 +725,7 @@ function miniCollectors(){
  return data.collectors.map(c=>`<div class="mini-collector" role="button" tabindex="0" data-action="profile" data-id="${esc(c.id)}">${avatar(c,colorAv(c))}<div class="mini-collector-main"><strong>${esc(c.name)}</strong><small>${esc(c.route)} · ${gpsLabel(c)}</small></div><div class="mini-collector-metric"><strong>${fmt(collected(today(),c.id))}</strong><small>${collectorTodayTx(c.id).length} pagos hoy</small></div>${ico('chevron-right','sm')}</div>`).join('');
 }
 function renderCollectorDashboard(){
- const c=currentSessionCollector();if(!c)return renderDashboard();
+ const c=currentSessionCollector();if(!c)return empty('Esperando el perfil del cobrador','Inicia sesión para cargar la cartera asignada.');
  const own=data.clients.filter(x=>x.collectorId===c.id&&!x.archived&&!x.deleted);
  const ownTasks=data.tasks.filter(t=>t.collectorId===c.id&&t.status!=='done').sort((a,b)=>(a.due+a.time).localeCompare(b.due+b.time)).slice(0,5);
  const ownTx=txOn(today(),c.id);const todayTotal=ownTx.reduce((s,t)=>s+t.amount,0);
