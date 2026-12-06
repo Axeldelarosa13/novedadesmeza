@@ -72,7 +72,7 @@ function mapClient(ownerUid,clientId,c,usersByUid){
   const total=movements.reduce((sum,item)=>sum+Math.max(0,safeNum(item.movement?.monto)),0);
   const assigned=c.currentAssignedCollectorUid||c.assignedCollectorUid||ownerUid;
   return {
-    id:clientId,ownerUid,folio:String(c.folio??''),name:c.nombre||'',item:c.producto||'',total:Math.round(total*100)/100,
+    id:clientId,ownerUid,folio:String(c.folio??''),creationId:c.control360CreationId||'',name:c.nombre||'',item:c.producto||'',total:Math.round(total*100)/100,
     down:safeNum(c.enganche),weekly:safeNum(c.abonoSemanal),collectorId:assigned,archived:c.archivada===true,deleted:c.deleted===true,
     address:c.direccion||'',phone:c.telefono||'',notes:c.notas||'',createdAt:c.createdAt||'',portfolioTag:c.adminPortfolioTag||'',portfolioTagLabel:c.adminPortfolioTagLabel||'',
     sourceTransferredTo:c.transferredTo||'',rawCosto:safeNum(c.costo),
@@ -287,8 +287,8 @@ async function appendMovement(client,tx){
   const result=await runTransaction(dest,current=>current===null?m:undefined,{applyLocally:false});
   if(result.committed)return;
   const existing=result.snapshot.val();
-  if(existing?.control360Id===tx.id)return;
-  throw new Error('Conflicto: ya existe un movimiento con esa clave. No se sobrescribió ningún abono.');
+  if(existing?.control360Id===tx.id&&existing.monto===m.monto&&existing.concepto===m.concepto)return;
+  throw new Error('Conflicto: ya existe un movimiento con esa clave. El movimiento anterior se conservó.');
 }
 function newClientNode(c,transactions){
   const movements=transactions.map(t=>movementFromTx(t,c));
@@ -389,18 +389,58 @@ async function persistDiff(current){
   pinConfigured=!!fresh.meta?.security?.pinConfigured;baseline=clone(fresh);if(!logoutInProgress&&isAuthenticated&&currentUser)window.MezaApp?.applyRemoteData(fresh,currentRole,currentUser.uid);
   }finally{localWriteInProgress=Math.max(0,localWriteInProgress-1);}
 }
-async function queueSync(current){
+function queueSync(current){
+  const snapshot=clone(current);
+  return queueWrite(()=>persistDiff(snapshot));
+}
+async function queueWrite(write){
   if(!isAuthenticated||logoutInProgress||!currentUser)throw new Error('Inicia sesión para guardar cambios.');
-  const snapshot=clone(current),epoch=sessionEpoch;
+  const epoch=sessionEpoch;
   queuedWrites++;writeVersion++;
   saveChain=saveChain.catch(()=>{}).then(()=>{
     if(epoch!==sessionEpoch||!isAuthenticated||!currentUser)throw new Error('La sesión terminó antes de guardar.');
-    return persistDiff(snapshot);
+    return write();
   }).finally(()=>{
     queuedWrites=Math.max(0,queuedWrites-1);
     if(realtimePending)scheduleRealtimeRefresh();
   });
   return saveChain;
+}
+function registerSale(client,sale){
+  return queueWrite(async()=>{
+    if(currentRole!=='admin')throw new Error('Solo el administrador puede registrar ventas adicionales.');
+    const path=`users/${client.ownerUid||EDGAR_UID}/clientes/${client.id}`;
+    const card=(await get(rootRef(path))).val();
+    if(!card||card.archivada===true||card.deleted===true)throw new Error('La tarjeta ya no está activa.');
+    const amount=Math.round(sale.amount*100)/100;
+    const tx={id:sale.id,collectorId:currentUser.uid,type:'charge',amount,at:sale.at,note:`Venta adicional: ${sale.product}`};
+    await appendMovement(client,tx);
+    scheduleRealtimeRefresh();
+  });
+}
+function registerClient(client,transactions){
+  return queueWrite(async()=>{
+    if(currentRole!=='admin')throw new Error('Solo el administrador puede dar de alta clientes.');
+    const folioKey=value=>String(value).trim().normalize('NFC').toLowerCase();
+    const folio=folioKey(client.folio);
+    const knownClients=latestAdminSnapshot
+      ?adminDataFromSnapshot(latestAdminSnapshot,baseline?.meta?.brand,currentUser.uid).clients
+      :baseline?.clients||[];
+    if(knownClients.some(c=>c.id!==client.id&&folioKey(c.folio)===folio)){
+      throw new Error(`El folio ${client.folio} ya está registrado.`);
+    }
+    const node={...newClientNode(client,transactions),control360ClientId:client.id,control360CreationId:client.creationId};
+    const dest=rootRef(`users/${EDGAR_UID}/clientes/${client.id}`);
+    const result=await runTransaction(dest,existing=>existing===null?node:undefined,{applyLocally:false});
+    if(!result.committed){
+      const existing=result.snapshot.val();
+      if(existing?.control360CreationId!==client.creationId)throw new Error(`El folio ${client.folio} ya está registrado.`);
+      const fields=['nombre','producto','costo','enganche','abonoSemanal','direccion','telefono','notas','folio','currentAssignedCollectorUid'];
+      if(fields.some(key=>existing[key]!==node[key]))throw new Error('El folio ya se guardó con otros datos. Revisa la tarjeta antes de continuar.');
+    }
+    await set(rootRef(`users/${client.collectorId||EDGAR_UID}/assignedClients/${client.id}`),EDGAR_UID);
+    scheduleRealtimeRefresh();
+  });
 }
 async function derivePinHash(pin,salt){
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(pin),'PBKDF2',false,['deriveBits']);
@@ -519,7 +559,7 @@ function friendlyAuthError(error){
 }
 
 
-window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
 
 window.MezaApp?.setLoginLogo();
 setBusy(true);
