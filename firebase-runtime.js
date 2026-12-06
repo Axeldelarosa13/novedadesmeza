@@ -54,6 +54,7 @@ function mapUser(uid,user,claims){
 function movementType(m){
   const amount=safeNum(m?.monto);
   if(amount>0)return 'charge';
+  if(m?.tipoPago==='initial'||m?.tipoPago==='payment')return m.tipoPago;
   if(String(m?.concepto||'').toLowerCase().includes('enganche'))return 'initial';
   return 'payment';
 }
@@ -274,11 +275,11 @@ function movementFromTx(tx,client){
   const date=tx.at?.slice(0,10)||isoDate();
   const concept=tx.note||(tx.type==='charge'?'Cargo de cartera':tx.type==='initial'?'Enganche inicial':'Abono semanal');
   const suffix=String(tx.id||Date.now()).replace(/[^a-zA-Z0-9]/g,'').slice(-7).toUpperCase();
-  return {concepto:concept,fecha:date,monto:amount,metodoPago:tx.method||'efectivo',cobrador:user.name||currentUser.displayName||currentUser.email,cobradorNombre:user.name||currentUser.displayName||currentUser.email,cobradorEmail:user.email||currentUser.email,cobradorTelefono:user.phone||'',createdAt:new Date().toISOString(),folioRecibo:tx.type==='charge'?'':(tx.folioRecibo||`NM-${date.replace(/-/g,'')}-${String(client.folio||client.id).replace(/[^a-zA-Z0-9]/g,'').slice(-5)}-${suffix}`),control360Id:tx.id,...(Number.isFinite(tx.previousBalance)?{saldoAnterior:tx.previousBalance,saldoRestante:tx.remainingBalance,hora:tx.at.slice(11,19)}:{})};
+  return {concepto:concept,fecha:date,monto:amount,metodoPago:tx.method||'efectivo',cobrador:user.name||currentUser.displayName||currentUser.email,cobradorNombre:user.name||currentUser.displayName||currentUser.email,cobradorEmail:user.email||currentUser.email,cobradorTelefono:user.phone||'',createdAt:new Date().toISOString(),folioRecibo:tx.type==='charge'?'':(tx.folioRecibo||`NM-${date.replace(/-/g,'')}-${String(client.folio||client.id).replace(/[^a-zA-Z0-9]/g,'').slice(-5)}-${suffix}`),control360Id:tx.id,...(tx.type==='charge'?{}:{tipoPago:tx.type}),...(Number.isFinite(tx.previousBalance)?{saldoAnterior:tx.previousBalance,saldoRestante:tx.remainingBalance,hora:tx.at.slice(11,19)}:{})};
 }
 function sameMovement(existing,expected){
   return existing?.control360Id===expected.control360Id&&existing.monto===expected.monto&&existing.concepto===expected.concepto
-    &&existing.fecha===expected.fecha&&existing.metodoPago===expected.metodoPago&&existing.cobradorEmail===expected.cobradorEmail;
+    &&movementType(existing)===movementType(expected)&&existing.fecha===expected.fecha&&existing.metodoPago===expected.metodoPago&&existing.cobradorEmail===expected.cobradorEmail;
 }
 async function appendMovement(client,tx){
   const owner=client.ownerUid||EDGAR_UID;
@@ -412,6 +413,7 @@ async function queueWrite(write){
 }
 function registerPayment(client,tx){
   return queueWrite(async()=>{
+    if(tx.type!=='payment'&&tx.type!=='initial')throw new Error('Selecciona un tipo de pago válido.');
     const owner=client.ownerUid||EDGAR_UID;
     const card=(await get(rootRef(`users/${owner}/clientes/${client.id}`))).val();
     const assigned=card?.currentAssignedCollectorUid||card?.assignedCollectorUid||owner;
@@ -422,13 +424,13 @@ function registerPayment(client,tx){
     const existing=movements.find(entry=>entry.movement?.control360Id===tx.id)?.movement;
     if(existing){
       if(sameMovement(existing,movementFromTx(tx,client)))return existing;
-      throw new Error('El abono ya existe con datos distintos. Consulta su ticket en el historial.');
+      throw new Error('El pago ya existe con datos distintos. Consulta su ticket en el historial.');
     }
     if(card.deleted||card.archivada)throw new Error('La tarjeta está archivada o dada de baja.');
     const pendingCents=movements.reduce((sum,{movement})=>sum+Math.round(safeNum(movement?.monto)*100),0);
     const amountCents=Math.round(tx.amount*100);
     if(!Number.isSafeInteger(amountCents)||amountCents<=0||amountCents>pendingCents){
-      throw new Error('El abono debe ser mayor que $0 y no superar el saldo pendiente.');
+      throw new Error('El importe debe ser mayor que $0 y no superar el saldo pendiente.');
     }
     const saved=await appendMovement(client,{...tx,previousBalance:pendingCents/100,remainingBalance:(pendingCents-amountCents)/100});
     scheduleRealtimeRefresh();
