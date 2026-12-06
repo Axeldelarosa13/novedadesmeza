@@ -84,7 +84,7 @@ function mapTransactions(ownerUid,clientId,c,collectorByEmail){
     const rawAmount=safeNum(m?.monto),type=movementType(m),legacyCollector=String(m?.cobrador||''),email=m?.cobradorEmail||(legacyCollector.includes('@')?legacyCollector:'');
     const collectorId=email? (email.toLowerCase()===RAMON_EMAIL.toLowerCase()?EDGAR_UID:(collectorByEmail[email.toLowerCase()]||'')) : '';
     const id=m?.control360Id||(source==='legacy'?`legacy_${clientId}_${index}`:`new_${clientId}_${key}`);
-    return {id,clientId,ownerUid,collectorId,type,amount:Math.abs(rawAmount),method:m?.metodoPago||m?.metodo||'efectivo',at:atDate(m?.fecha||m?.createdAt),note:m?.concepto||'',folioRecibo:m?.folioRecibo||'',legacyIndex:index,ledgerSource:source,eventKey:source==='new'?key:null,rawMovement:m};
+    return {id,clientId,ownerUid,collectorId,type,amount:Math.abs(rawAmount),method:m?.metodoPago||m?.metodo||'efectivo',at:m?.hora&&m.fecha?`${m.fecha}T${m.hora}`:atDate(m?.fecha||m?.createdAt),note:m?.concepto||'',folioRecibo:m?.folioRecibo||'',legacyIndex:index,ledgerSource:source,eventKey:source==='new'?key:null,rawMovement:m};
   });
 }
 function mapActivity(users){
@@ -271,10 +271,14 @@ function attachCollectorClientListeners(uid,index,epoch=realtimeEpoch){
 function movementFromTx(tx,client){
   const user=(window.MezaApp?.getData()?.collectors||[]).find(c=>c.id===tx.collectorId)||{};
   const amount=safeNum(tx.amount)*(tx.type==='charge'?1:-1);
-  const date=isoDate(tx.at);
+  const date=tx.at?.slice(0,10)||isoDate();
   const concept=tx.note||(tx.type==='charge'?'Cargo de cartera':tx.type==='initial'?'Enganche inicial':'Abono semanal');
   const suffix=String(tx.id||Date.now()).replace(/[^a-zA-Z0-9]/g,'').slice(-7).toUpperCase();
-  return {concepto:concept,fecha:date,monto:amount,metodoPago:tx.method||'efectivo',cobrador:user.name||currentUser.displayName||currentUser.email,cobradorNombre:user.name||currentUser.displayName||currentUser.email,cobradorEmail:user.email||currentUser.email,cobradorTelefono:user.phone||'',createdAt:new Date().toISOString(),folioRecibo:tx.type==='charge'?'':(tx.folioRecibo||`NM-${date.replace(/-/g,'')}-${String(client.folio||client.id).replace(/[^a-zA-Z0-9]/g,'').slice(-5)}-${suffix}`),control360Id:tx.id};
+  return {concepto:concept,fecha:date,monto:amount,metodoPago:tx.method||'efectivo',cobrador:user.name||currentUser.displayName||currentUser.email,cobradorNombre:user.name||currentUser.displayName||currentUser.email,cobradorEmail:user.email||currentUser.email,cobradorTelefono:user.phone||'',createdAt:new Date().toISOString(),folioRecibo:tx.type==='charge'?'':(tx.folioRecibo||`NM-${date.replace(/-/g,'')}-${String(client.folio||client.id).replace(/[^a-zA-Z0-9]/g,'').slice(-5)}-${suffix}`),control360Id:tx.id,...(Number.isFinite(tx.previousBalance)?{saldoAnterior:tx.previousBalance,saldoRestante:tx.remainingBalance,hora:tx.at.slice(11,19)}:{})};
+}
+function sameMovement(existing,expected){
+  return existing?.control360Id===expected.control360Id&&existing.monto===expected.monto&&existing.concepto===expected.concepto
+    &&existing.fecha===expected.fecha&&existing.metodoPago===expected.metodoPago&&existing.cobradorEmail===expected.cobradorEmail;
 }
 async function appendMovement(client,tx){
   const owner=client.ownerUid||EDGAR_UID;
@@ -285,9 +289,9 @@ async function appendMovement(client,tx){
   if(!eventKey)throw new Error('El movimiento no tiene un identificador válido.');
   const dest=rootRef(`users/${owner}/clientes/${client.id}/movimientosNuevos/${eventKey}`);
   const result=await runTransaction(dest,current=>current===null?m:undefined,{applyLocally:false});
-  if(result.committed)return;
+  if(result.committed)return m;
   const existing=result.snapshot.val();
-  if(existing?.control360Id===tx.id&&existing.monto===m.monto&&existing.concepto===m.concepto)return;
+  if(sameMovement(existing,m))return existing;
   throw new Error('Conflicto: ya existe un movimiento con esa clave. El movimiento anterior se conservó.');
 }
 function newClientNode(c,transactions){
@@ -405,6 +409,31 @@ async function queueWrite(write){
     if(realtimePending)scheduleRealtimeRefresh();
   });
   return saveChain;
+}
+function registerPayment(client,tx){
+  return queueWrite(async()=>{
+    const owner=client.ownerUid||EDGAR_UID;
+    const card=(await get(rootRef(`users/${owner}/clientes/${client.id}`))).val();
+    const assigned=card?.currentAssignedCollectorUid||card?.assignedCollectorUid||owner;
+    if(!card||(currentRole!=='admin'&&(assigned!==currentUser.uid||tx.collectorId!==currentUser.uid))){
+      throw new Error('La tarjeta no está disponible en tu cartera.');
+    }
+    const movements=allClientMovementEntries(card);
+    const existing=movements.find(entry=>entry.movement?.control360Id===tx.id)?.movement;
+    if(existing){
+      if(sameMovement(existing,movementFromTx(tx,client)))return existing;
+      throw new Error('El abono ya existe con datos distintos. Consulta su ticket en el historial.');
+    }
+    if(card.deleted||card.archivada)throw new Error('La tarjeta está archivada o dada de baja.');
+    const pendingCents=movements.reduce((sum,{movement})=>sum+Math.round(safeNum(movement?.monto)*100),0);
+    const amountCents=Math.round(tx.amount*100);
+    if(!Number.isSafeInteger(amountCents)||amountCents<=0||amountCents>pendingCents){
+      throw new Error('El abono debe ser mayor que $0 y no superar el saldo pendiente.');
+    }
+    const saved=await appendMovement(client,{...tx,previousBalance:pendingCents/100,remainingBalance:(pendingCents-amountCents)/100});
+    scheduleRealtimeRefresh();
+    return saved;
+  });
 }
 function registerSale(client,sale){
   return queueWrite(async()=>{
@@ -559,7 +588,7 @@ function friendlyAuthError(error){
 }
 
 
-window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,registerPayment,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
 
 window.MezaApp?.setLoginLogo();
 setBusy(true);
