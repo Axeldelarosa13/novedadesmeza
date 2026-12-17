@@ -796,6 +796,7 @@ function requestAdminPin(action,id=''){
 }
 function continueAdminAction(action,id=''){
  state.adminAuthorization={action,id:String(id||''),expires:Date.now()+120000};
+ if(action==='review'){reviewPrompt(id);return;}
  if(action==='add-sale'){closeDrawer();modalAddSale(id);return;}
  if(action==='edit-client'){closeDrawer();modalEditClient(id);return;}
  if(action==='delete-client'){closeDrawer();modalDeleteClient(id);return;}
@@ -936,7 +937,7 @@ const allActivities=()=>{
  activityIndex={txSource:tx,txLength:tx.length,auditSource:audit,auditLength:audit.length,entries};
  return entries;
 };
-const activityName = a=>({abono:'Abono registrado',enganche:'Enganche recibido',cargo:'Cargo / compra adicional',visita:'Visita al cliente',sesion:'Inicio de sesión',nota:'Nota registrada',acceso:'Cambio de acceso',tarea:'Agenda operativa',reasignacion:'Cambio de responsable'})[a]||'Movimiento';
+const activityName = a=>({seguimiento:'En seguimiento',finSeguimiento:'Fin de seguimiento',abono:'Abono registrado',enganche:'Enganche recibido',cargo:'Cargo / compra adicional',visita:'Visita al cliente',sesion:'Inicio de sesión',nota:'Nota registrada',acceso:'Cambio de acceso',tarea:'Agenda operativa',reasignacion:'Cambio de responsable'})[a]||'Movimiento';
 const activityIcon = a=>({abono:'wallet',enganche:'coins',cargo:'receipt',visita:'map-pin',sesion:'user-round-check',nota:'file-text',acceso:'shield-check',tarea:'clipboard-list',reasignacion:'route'})[a]||'activity';
 const colorAv = c => c?.color||'#987253';
 const avatar = (subject,color,size='')=>{const entity=typeof subject==='object'&&subject?subject:{name:subject};const name=entity.name||'';return `<div class="avatar ${size}" style="background:linear-gradient(140deg,${esc(color||entity.color||tone[0])},#26221e)">${esc(initials(name))}</div>`;};
@@ -1148,11 +1149,52 @@ function renderCollectorProfile(){
  </div>`;
 }
 
+function reviewIndex(){
+ const records=new Map();
+ if(!isAdminMode())return records;
+ for(const a of data.audit){
+  if(a.actorUid!==window.MezaFirebase?.uid||!['seguimiento','finSeguimiento'].includes(a.action))continue;
+  if(!records.has(a.clientId)||records.get(a.clientId).at<a.at)records.set(a.clientId,a);
+ }
+ for(const [id,a] of records)if(a.action==='finSeguimiento')records.delete(id);
+ return records;
+}
+function reviewList(download=false){
+ if(!isAdminMode())return;
+ const records=reviewIndex();
+ const rows=data.clients.filter(c=>records.has(c.id)).map(c=>[c.folio,c.name,c.phone,balance(c),records.get(c.id).at.slice(0,10),records.get(c.id).detail,c.id]);
+ if(download){
+  const head=['Folio','Cliente','Teléfono','Saldo MXN','Fecha','Motivo'];
+  return downloadBlob('Seguimiento_'+today()+'.csv',[head,...rows.map(r=>r.slice(0,6))].map(r=>r.map(v=>csvEscape(v)).join(',')).join('\r\n'));
+ }
+ openModal('Clientes en seguimiento ('+rows.length+')','Las cuentas siguen en cartera. Abrir una ficha permite retirar al cliente de la lista.',
+ rows.length?btn('Descargar CSV para Excel','download','review-export','btn primary')+
+ '<div style="max-height:55vh;overflow:auto">'+rows.map(([folio,name,phone,sum,date,reason,id])=>
+ '<div class="card card-pad" style="margin-top:12px;overflow-wrap:anywhere"><strong>'+esc(name)+' · '+esc(folio)+'</strong><p>'+esc(phone||'')+' · Saldo '+fmt(sum)+'</p><p>'+esc(date)+' · '+esc(reason)+'</p>'+btn('Ver ficha','users','search-client-open','btn','data-id="'+esc(id)+'"')+'</div>').join('')+'</div>':
+ '<p>Abre la ficha de un cliente y selecciona “Agregar a seguimiento”.</p>');
+}
+function reviewPrompt(id){
+ const entry=reviewIndex().get(id);
+ closeDrawer();
+ openModal(entry?'Retirar de seguimiento':'Agregar a seguimiento',client(id).name||'Cliente',
+ (entry?'<p>'+esc(entry.detail)+'</p>':'<label class="input-label">Motivo del seguimiento<textarea id="reviewReason" class="field" maxlength="250" rows="3" placeholder="Ej. Incumplimiento del acuerdo de pago"></textarea></label>')+
+ '<div class="modal-actions">'+btn(entry?'Retirar':'Guardar','check','review-save','btn primary','data-id="'+esc(id)+'"')+'</div>');
+}
+function reviewSave(id){
+ if(!isAdminMode()||!client(id))return;
+ const input=document.getElementById('reviewReason');
+ if(Boolean(input)===reviewIndex().has(id))return toast('Vuelve a abrir la ficha.','warning');
+ if(input&&!input.value.trim())return toast('Escribe el motivo.','warning');
+ if(!consumeAdminAuthorization('review',id))return;
+ data.audit.push({id:makeId('audit'),clientId:id,collectorId:client(id).collectorId,actorUid:window.MezaFirebase.uid,action:input?'seguimiento':'finSeguimiento',at:localNow()+'.'+String(new Date().getMilliseconds()).padStart(3,'0'),detail:input?input.value.trim():'Retirado de seguimiento'});
+ save();closeModal();render();reviewList();
+}
 function renderClients(){
  const scope=data.clients.filter(c=>!c.deleted&&(state.roleMode!=='collector'||c.collectorId===state.activeCollectorId));
  const active=scope.filter(c=>!c.archived).length,late=scope.filter(c=>clientStatus(c)==='late').length,paidCount=scope.filter(c=>clientStatus(c)==='paid').length;
  const admin=isAdminMode();
  return `<div class="reveal">${headline('DIRECTORIO Y CARTERA','Clientes y tarjetas',admin?'Consulta saldos, movimientos y administra la asignación de clientes.':'Consulta únicamente los clientes de tu cartera y registra sus abonos.',`${admin?btn('Nuevo cliente','plus','new-client','btn primary'):''}${btn('Nuevo abono','wallet','new-payment','btn')}`)}
+ ${admin?btn("Clientes en seguimiento ("+reviewIndex().size+")","archive","review-list","btn"):""}
  ${!admin?`<div class="client-permission-note">${ico('shield-check','lg')} <span><strong>Acceso de cobrador.</strong> Puedes consultar tu cartera, registrar pagos y visitas. No puedes editar, reasignar, archivar ni dar de baja clientes; esas acciones requieren al administrador y su PIN.</span></div>`:''}
  <div class="kpi-row">${kpi('Clientes en cartera',active,'Sin tarjetas archivadas','users')}${kpi('Saldo pendiente',fmt(scope.filter(c=>!c.archived).reduce((s,c)=>s+balance(c),0)),'Cartera activa','wallet')}${kpi('Por revisar',late,'Cuentas con retraso','alert-circle')}${kpi('Liquidadas',paidCount,'Tarjetas aún visibles','check-circle-2')}</div>
  <section class="card card-pad">
@@ -1202,7 +1244,7 @@ function openClientDrawer(clientId){
  if(state.roleMode==='collector'&&c.collectorId!==state.activeCollectorId)return toast('Este cliente no pertenece a tu cartera asignada.','error');
  const moves=allTx().filter(t=>t.clientId===clientId);
  const balanceNow=balance(c),pct=Math.min(100,Math.round(paid(c.id)/c.total*100)),admin=isAdminMode();
- const adminActions=admin?`<div class="client-admin-actions">${!c.archived&&!c.deleted?btn('Registrar nueva venta','plus','add-sale','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Editar datos','user-pen','edit-client','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Dar de baja','trash-2','delete-client','btn danger',`data-id="${esc(c.id)}"`):''}${c.deleted?btn('Restaurar cliente','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived?btn('Reasignar cobrador','route','reassign-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived&&balanceNow<=.001?btn('Archivar tarjeta liquidada','archive','archive-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&c.archived?btn('Restaurar tarjeta','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}</div>`:`<div class="client-permission-note">${ico('lock','lg')} <span><strong>Datos protegidos.</strong> Como cobrador puedes consultar esta cuenta y registrar abonos o visitas, pero no puedes editar, reasignar, archivar ni dar de baja clientes. Solicita al administrador que lo haga con su PIN.</span></div>`;
+ const adminActions=admin?`<div class="client-admin-actions">${btn(reviewIndex().has(c.id)?"Retirar de seguimiento":"Agregar a seguimiento","archive","review","btn",`data-id="${esc(c.id)}"`)}${!c.archived&&!c.deleted?btn('Registrar nueva venta','plus','add-sale','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Editar datos','user-pen','edit-client','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Dar de baja','trash-2','delete-client','btn danger',`data-id="${esc(c.id)}"`):''}${c.deleted?btn('Restaurar cliente','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived?btn('Reasignar cobrador','route','reassign-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived&&balanceNow<=.001?btn('Archivar tarjeta liquidada','archive','archive-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&c.archived?btn('Restaurar tarjeta','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}</div>`:`<div class="client-permission-note">${ico('lock','lg')} <span><strong>Datos protegidos.</strong> Como cobrador puedes consultar esta cuenta y registrar abonos o visitas, pero no puedes editar, reasignar, archivar ni dar de baja clientes. Solicita al administrador que lo haga con su PIN.</span></div>`;
  const standardActions=`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${!c.archived&&!c.deleted&&balanceNow>0?btn('Registrar abono','plus','new-payment','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived?btn('Programar visita','calendar','new-task','btn',`data-id="${esc(c.id)}"`):''}</div>`;
  $('#detailDrawer').innerHTML=`<div class="drawer-head"><div><div class="page-eyebrow">DETALLE DE CLIENTE ${c.deleted?'· BAJA':''}</div><h2 style="font-size:23px;margin:0;letter-spacing:-.7px">${esc(c.name)}</h2><p class="page-subtitle">${esc(c.folio)} · ${esc(c.item)}</p></div><button class="btn icon-only" data-action="close-drawer" title="Cerrar">${ico('x')}</button></div>
  <div style="margin:20px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">${pill(clientStatusLabel(clientStatus(c)),clientStatusTone(clientStatus(c)))} ${c.portfolioTag==='RAMON'?'<span class="portfolio-tag">CARTERA DE RAMÓN</span>':''}<span class="small muted">${esc(c.address)}</span></div>
@@ -2079,6 +2121,10 @@ function handleAction(button){
   case 'edit-client':requestAdminPin('edit-client',id);break;
   case 'add-sale':requestAdminPin('add-sale',id);break;
   case 'delete-client':requestAdminPin('delete-client',id);break;
+  case 'review':requestAdminPin('review',id);break;
+  case 'review-save':reviewSave(id);break;
+  case 'review-list':reviewList();break;
+  case 'review-export':reviewList(true);break;
   case 'archive-client':requestAdminPin('archive-client',id);break;
   case 'archive-confirm':{
    const c=client(id);if(!consumeAdminAuthorization('archive-client',id))break;if(c&&balance(c)<=.001){c.archived=true;data.audit.push({id:makeId('audit'),collectorId:c.collectorId,clientId:c.id,action:'archivo',at:localNow(),detail:'Tarjeta liquidada archivada por administrador; abonos preservados.'});save();closeModal();closeDrawer();render();toast('Tarjeta archivada; los abonos siguen en el corte.');}break;}
