@@ -1245,7 +1245,7 @@ function openClientDrawer(clientId){
  const moves=allTx().filter(t=>t.clientId===clientId);
  const balanceNow=balance(c),pct=Math.min(100,Math.round(paid(c.id)/c.total*100)),admin=isAdminMode();
  const adminActions=admin?`<div class="client-admin-actions">${btn(reviewIndex().has(c.id)?"Retirar de seguimiento":"Agregar a seguimiento","archive","review","btn",`data-id="${esc(c.id)}"`)}${!c.archived&&!c.deleted?btn('Registrar nueva venta','plus','add-sale','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Editar datos','user-pen','edit-client','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted?btn('Dar de baja','trash-2','delete-client','btn danger',`data-id="${esc(c.id)}"`):''}${c.deleted?btn('Restaurar cliente','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived?btn('Reasignar cobrador','route','reassign-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived&&balanceNow<=.001?btn('Archivar tarjeta liquidada','archive','archive-client','btn',`data-id="${esc(c.id)}"`):''}${!c.deleted&&c.archived?btn('Restaurar tarjeta','refresh-cw','restore-client','btn',`data-id="${esc(c.id)}"`):''}</div>`:`<div class="client-permission-note">${ico('lock','lg')} <span><strong>Datos protegidos.</strong> Como cobrador puedes consultar esta cuenta y registrar abonos o visitas, pero no puedes editar, reasignar, archivar ni dar de baja clientes. Solicita al administrador que lo haga con su PIN.</span></div>`;
- const standardActions=`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${!c.archived&&!c.deleted&&balanceNow>0?btn('Registrar abono','plus','new-payment','btn primary',`data-id="${esc(c.id)}"`):''}${!c.deleted&&!c.archived?btn('Programar visita','calendar','new-task','btn',`data-id="${esc(c.id)}"`):''}</div>`;
+ const standardActions=`<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${!c.archived&&!c.deleted&&balanceNow>0?btn('Registrar abono','plus','new-payment','btn primary',`data-id="${esc(c.id)}"`):''}${whatsappButton(c)}${!c.deleted&&!c.archived?btn('Programar visita','calendar','new-task','btn',`data-id="${esc(c.id)}"`):''}</div>`;
  $('#detailDrawer').innerHTML=`<div class="drawer-head"><div><div class="page-eyebrow">DETALLE DE CLIENTE ${c.deleted?'· BAJA':''}</div><h2 style="font-size:23px;margin:0;letter-spacing:-.7px">${esc(c.name)}</h2><p class="page-subtitle">${esc(c.folio)} · ${esc(c.item)}</p></div><button class="btn icon-only" data-action="close-drawer" title="Cerrar">${ico('x')}</button></div>
  <div style="margin:20px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">${pill(clientStatusLabel(clientStatus(c)),clientStatusTone(clientStatus(c)))} ${c.portfolioTag==='RAMON'?'<span class="portfolio-tag">CARTERA DE RAMÓN</span>':''}<span class="small muted">${esc(c.address)}</span></div>
  <div style="padding:21px;background:linear-gradient(120deg,#33271e,#77553a);color:#fff;border-radius:15px"><div class="small" style="color:#ddcbb9">Saldo pendiente</div><div style="font:800 31px 'Plus Jakarta Sans',sans-serif;margin:9px 0 14px">${fmt(balanceNow)}</div><div class="progress" style="background:#ffffff33"><b style="width:${pct}%"></b></div><div class="small" style="margin-top:9px;color:#eee0cf">${pct}% de la tarjeta liquidado</div></div>
@@ -1608,12 +1608,40 @@ function receiptMarkup(t){
  ${Number.isFinite(movement.saldoRestante)?row('Saldo restante',fmt(movement.saldoRestante)):''}</dl>
  <p><strong>Concepto</strong><br>${esc(t.note||'Abono')}</p><footer>Gracias por su pago.</footer></article>`;
 }
+function whatsappButton(c,t){
+ if(!c||c.deleted)return '';
+ const extra=t?' data-value="'+esc(encodeURIComponent(whatsappMessage(c,t)))+'"':'';
+ return btn(t?'Enviar recibo por WhatsApp':'Enviar saldo por WhatsApp',null,'client-whatsapp','btn','style="background:#087453;color:white;white-space:normal" data-id="'+esc(c.id)+'"'+extra);
+}
+function whatsappMessage(c,t){
+ const lines=['Hola, '+c.name+'. Somos Novedades Meza.'];
+ if(c.folio)lines.push('Folio de tarjeta: '+c.folio);
+ if(t){
+  lines.push((t.type==='initial'?'Enganche':'Abono')+' recibido: '+fmt(t.amount),'Fecha: '+humanDate(t.at),'Recibo: '+(t.folioRecibo||t.id));
+  const remaining=t.rawMovement?.saldoRestante;
+  if(Number.isFinite(remaining))lines.push('Saldo después del pago: '+fmt(remaining));
+  lines.push('¡Gracias por tu pago!');
+ }else{
+  const due=balance(c);
+  lines.push(due>0?'Te recordamos que tu saldo pendiente es de '+fmt(due)+'.':'Tu cuenta está liquidada. Saldo: '+fmt(0)+'.');
+ }
+ return lines.join('\n');
+}
+function openClientWhatsapp(id,value){
+ const c=client(id);
+ if(!c||c.deleted||(!isAdminMode()&&c.collectorId!==state.activeCollectorId))return toast('Cliente no disponible.','error');
+ const phone=String(c.phone||'').replace(/[\s().-]/g,'').match(/^(?:\+?521?)?([2-9]\d{9})$/);
+ if(!phone||/^(\d)\1{9}$/.test(phone[1]))return toast('Revisa el teléfono del cliente en Editar datos. Se requieren 10 dígitos de México.','error');
+ if(!window.confirm('¿Abrir WhatsApp para '+c.name+' al +52 '+phone[1]+'? Revisa el mensaje antes de enviarlo.'))return;
+ window.open('https://wa.me/52'+phone[1]+'?text='+(value||encodeURIComponent(whatsappMessage(c))),'_blank','noopener,noreferrer');
+}
 function modalTransaction(id,savedTicket){
  const t=savedTicket||data.tx.find(x=>x.id===id);
  if(!t||!['payment','initial'].includes(t.type))return;
  closeDrawer();
- openModal('Vista previa del ticket','Selecciona el ancho de tu impresora.',
+ openModal('Vista previa del ticket','Comparte el recibo o selecciona el ancho de tu impresora.',
  `<label class="input-label receipt-size">Tamaño del ticket <select class="select" id="receiptWidth"><option value="58">58 mm</option><option value="80">80 mm</option></select></label>
+ ${whatsappButton(client(t.clientId),t)}
  <div id="receiptPreview">${receiptMarkup(t)}</div>
  <div class="modal-actions"><button type="button" class="btn" data-action="close-modal">Cerrar</button><button type="button" class="btn primary" data-action="print-receipt">${ico('printer','sm')} Imprimir ticket</button></div>`);
 }
@@ -2116,6 +2144,7 @@ function handleAction(button){
   case 'export-collector':if(!isAdminMode())return toast('Solo el administrador puede exportar expedientes.','error');exportCollectorReport(id);break;
   case 'export-report':if(!isAdminMode())return toast('Solo el administrador puede exportar reportes globales.','error');exportTransactions(data.tx.filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)>=dayOffset(1-state.reportDays)),`Meza_Reporte_${state.reportDays}dias.csv`);break;
   case 'export-backup':if(!isAdminMode())return toast('Solo el administrador puede descargar respaldos.','error');downloadBlob(`Meza_Respaldo_${today()}.json`,JSON.stringify(data,null,2),'application/json');break;
+  case 'client-whatsapp':openClientWhatsapp(id,value);break;
   case 'transaction-detail':modalTransaction(id);break;
   case 'print-receipt':printReceipt();break;
   case 'edit-client':requestAdminPin('edit-client',id);break;
