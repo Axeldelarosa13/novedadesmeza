@@ -1,6 +1,6 @@
 import { firebaseConfig } from './firebase-config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult, setPersistence, inMemoryPersistence } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult, setPersistence, browserLocalPersistence, inMemoryPersistence } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getDatabase, ref, get, set, update, onValue, runTransaction } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js';
 
 const PROJECT='novedades-meza-control-360';
@@ -525,6 +525,7 @@ async function logout(){
     try{await saveChain;}catch(e){message='Sesión cerrada. Un cambio no pudo sincronizarse; verifica los movimientos al volver a entrar.';}
     if(locationWatch!==null){try{await Promise.race([stopLocationShare(),new Promise(resolve=>setTimeout(resolve,1500))]);}catch{}}
     resetClientSession(message);
+    const remember=$('#rememberSession');if(remember)remember.checked=false;
     if(auth)await signOut(auth);
     authReady=true;status('SESIÓN CERRADA',false);
   }catch(e){
@@ -538,20 +539,27 @@ function setBusy(busy){
   const reset=$('#firebaseResetButton');if(reset)reset.disabled=busy;
 }
 async function prepareAuthentication(){
-  authReady=false;setBusy(true);showGate('Preparando acceso seguro. Se solicitará tu contraseña.');
+  authReady=false;setBusy(true);showGate('Verificando sesión…');
   try{
     await auth.authStateReady();
-    await setPersistence(auth,inMemoryPersistence);
-    if(auth.currentUser)await signOut(auth);
-    resetClientSession('Ingresa tu correo y contraseña para abrir tu cartera.');
-    // Observers may invalidate a session; they never grant access.
+    const saved=auth.currentUser;
+    if(saved){
+      loginInProgress=true;
+      const attempt=++sessionEpoch;
+      try{
+        await activateUser(saved,attempt);
+      }catch(e){
+        resetClientSession(friendlyAuthError(e));
+        if(auth.currentUser?.uid===saved.uid)await signOut(auth);
+      }finally{loginInProgress=false;}
+    }else resetClientSession('Ingresa tu correo y contraseña para abrir tu cartera.');
     onAuthStateChanged(auth,user=>{
       if(logoutInProgress||loginInProgress)return;
       if(isAuthenticated&&user?.uid===currentUser?.uid)return;
       if(user){void logout();return;}
       if(isAuthenticated){resetClientSession('Tu sesión terminó. Vuelve a iniciar sesión.');status('SESIÓN CERRADA',false);}
     });
-    authReady=true;status('SESIÓN CERRADA',false);setBusy(false);
+    authReady=true;if(!isAuthenticated)status('SESIÓN CERRADA',false);setBusy(false);
   }catch(e){
     resetClientSession('No se pudo preparar el acceso seguro. Recarga la página e inténtalo de nuevo.');
     status('ERROR DE AUTENTICACIÓN',false);setBusy(true);
@@ -566,6 +574,8 @@ async function submitLogin(event){
   loginInProgress=true;const attempt=++sessionEpoch;
   setBusy(true);showGate('Verificando cuenta y contraseña…');
   try{
+    const remember=$('#rememberSession')?.checked;
+    await setPersistence(auth,remember?browserLocalPersistence:inMemoryPersistence);
     const credential=await signInWithEmailAndPassword(auth,email,password);
     clearPassword();assertLoginAttempt(credential.user,attempt);
     showGate('Cargando cartera y permisos…');await activateUser(credential.user,attempt);
