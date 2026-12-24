@@ -19,7 +19,7 @@
  new vm.Script(inline,{filename:'index.html:inline'});
  const marker="if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();";
  assert.ok(inline.includes(marker),'No se encontró el arranque controlado para pruebas.');
- const injected=inline.replace(marker,"window.__qa={setData(value){data=value;ensureDataShape();},setState(value){Object.assign(state,value);},render,barChart,filteredCollectors,applyBranding,paid,lastPayment,allTx,allActivities,clientStatus};\n"+marker);
+ const injected=inline.replace(marker,"window.__qa={setData(value){data=value;ensureDataShape();},setState(value){Object.assign(state,value);},render,barChart,filteredCollectors,applyBranding,paid,lastPayment,allTx,allActivities,clientStatus,routeAddress,routePortfolio,routeWeek,orderDay,routeSequence,routePlaces,routeDirections};\n"+marker);
  const elements=new Map();
  function element(){
   return {
@@ -66,13 +66,13 @@
  qa.setData({collectors:[collector],clients:[client],tx:[tx],tasks:[],audit:[],
   meta:{version:5,created:Date.now(),brand:{name:'Novedades Meza',tag:'CONTROL 360',
    tagline:'Panel de cobranza',adminName:'Edgar Meza',adminRole:'Administrador'},security:{pinConfigured:false}}});
- const adminViews=['dashboard','operations','clients','cash','collectors','collectorProfile','gps','activity','reports','settings'];
+ const adminViews=['dashboard','operations','routes','clients','cash','collectors','collectorProfile','gps','activity','reports','settings'];
  for(const view of adminViews){
   qa.setState({roleMode:'admin',activeCollectorId:'edgar-test',view,
    collectorId:collector.id});
   assert.doesNotThrow(()=>qa.render(),`Fallo renderizando vista ${view}.`);
  }
- const collectorViews=['dashboard','operations','clients'];
+ const collectorViews=['dashboard','operations','routes','clients'];
  for(const view of collectorViews){
   qa.setState({roleMode:'collector',activeCollectorId:collector.id,view});
   assert.doesNotThrow(()=>qa.render(),`Fallo en vista de cobrador ${view}.`);
@@ -85,6 +85,66 @@
  assert.ok(qa.barChart(7).includes('chart-bar'),'El gráfico de pagos no se genera.');
  qa.applyBranding();
  assert.equal(elements.get('#brandTagSide').textContent,'CONTROL 360','No se aplicó el branding.');
+ // Rutas de cobranza. Datos inventados para dos carteras y dos semanas.
+ const {routeAddress,routePortfolio,routeWeek,orderDay,routeSequence,routePlaces,routeDirections}=qa;
+ const weekdays=routeWeek('2026-12-24');
+ assert.equal(weekdays.join(','),'2026-12-21,2026-12-22,2026-12-23,2026-12-24,2026-12-25');
+ assert.equal(routeWeek('2026-12-26')[0],'2026-12-28');
+ assert.equal(routeWeek('2026-12-27',true)[0],'2027-01-04');
+ assert.equal(routeAddress('Av. Manzanillo 22, Barra de Navidad, Jalisco').place.name,'Barra de Navidad');
+ assert.equal(routeAddress('Av. Manzanillo 22'),null);
+ assert.equal(routeAddress('Calle de prueba, Manzanillo, Colima').place.name,'Manzanillo');
+ assert.equal(routeAddress('Calle de prueba #2, EL CHAVARIN, Manzanillo').place.name,'El Chavarín');
+ assert.equal(routeAddress('Calle uno 2, Cihuatln').place.name,'Cihuatlán');
+ assert.equal(routeAddress('Carretera Melaque Cihuatlán'),null);
+ assert.equal(routeAddress('Sin referencia'),null);
+ assert.equal(routeAddress('Villa Obregón, San Patricio Melaque').destination,'');
+ const places=routePlaces.slice(0,2);
+ for(const start of places)assert.equal(routeSequence(places,start)[0],start);
+ const accounts=Array.from({length:60},(_,i)=>({...client,id:'r-'+i,folio:i,name:'Ejemplo '+i,address:'Calle Ejemplo '+String.fromCharCode(65+i%12)+' '+(1+i)+', '+routePlaces[i%6].name}));
+ const unclear={...client,id:'unknown',address:'<img> sin localidad'};
+ const other={...client,id:'other',collectorId:'different',name:'Cartera ajena',address:'Otra 3, Cihuatlán'};
+ const routeData={collectors:[collector,{...collector,id:'different'}],clients:[...accounts,other,unclear,
+  {...accounts[0],id:'removed',deleted:true},{...accounts[1],id:'archive',archived:true},{...accounts[2],id:'paid',total:0}],
+  tx:[],tasks:[],audit:[],meta:{}};
+ qa.setData(routeData);qa.setState({view:'routes',roleMode:'collector',activeCollectorId:collector.id,routeUser:'different'});
+ const plan=()=>routePortfolio(collector.id,weekdays),before=plan();
+ assert.equal(before.review.length,1);assert.equal(before.active,61);
+ assert.equal(routePortfolio('different',weekdays).active,0);
+ assert.ok(before.days.every(list=>list.length>0));
+ const byId=p=>new Map(p.days.flat().map(r=>[r.c.id,r.day]));
+ const assigned=byId(before);
+ assert.equal(assigned.size,60);assert.equal(before.days.flat().length,60);
+ for(const c of accounts.slice(12))assert.equal(assigned.get(c.id),assigned.get('r-'+c.folio%12));
+ const first=orderDay(before.days[0],null);
+ const url=routeDirections(first);
+ assert.match(url,/google.com\/maps\/dir/);assert.match(url,/waypoints=/);
+ assert.doesNotMatch(url,/clientId|saldo|TEST-001|collectorId/);
+ assert.equal(routeDirections([before.review[0]]),'');
+ routeData.tx.push({clientId:'r-0',type:'payment',amount:1000,at:weekdays[0]+'T09:00:00'},
+   {clientId:'r-1',type:'payment',amount:10,at:weekdays[0]+'T10:00:00'});
+ routeData.audit.push({clientId:'r-2',collectorId:collector.id,action:'visita',at:weekdays[1]+'T08:00:00'});
+ const after=plan();
+ assert.equal(byId(after).has('r-0'),false);
+ for(const r of after.days.flat())assert.equal(assigned.get(r.c.id),r.day);
+ assert.deepEqual(Array.from(after.days.flat().filter(r=>r.done),r=>r.c.id).sort(),['r-1','r-2']);
+ const visit={type:'visita',collectorId:collector.id,due:weekdays[3],status:'pending'};
+ routeData.tasks.push({...visit,id:'late',time:'16:00',clientId:'r-3'},
+  {...visit,id:'early',time:'09:00',clientId:'r-4'},{...visit,id:'second',time:'10:00',clientId:'r-4'},
+  {...visit,id:'weekend',time:'08:00',clientId:'r-5',due:'2026-12-26'});
+ const timed=plan();
+ assert.equal(timed.weekend,1);
+ assert.equal(timed.days.flat().length,59);
+ assert.equal(orderDay(timed.days[3],null).slice(0,2).map(r=>r.c.id).join(','),'r-4,r-3');
+ const nextWeek=routePortfolio(collector.id,routeWeek('2026-12-24',true));
+ assert.equal(nextWeek.days.flat().filter(r=>r.done||r.task).length,0);
+ qa.setState({routeFilter:'review'});qa.render();
+ assert.match(elements.get('#view').innerHTML,/&lt;img&gt; sin localidad/);
+ assert.doesNotMatch(elements.get('#view').innerHTML,/Cartera ajena|Corregir dirección|google.com\/maps/);
+ qa.setState({roleMode:'admin',routeUser:'different',routeDay:0,routeFilter:'pending'});qa.render();
+ assert.match(elements.get('#view').innerHTML,/Cartera ajena/);
+ assert.match(elements.get('#view').innerHTML,/id="routeUser"/);
+ console.log('CONTROL360_DAILY_ROUTES_TESTS_PASSED');
  // Regression: 515 clients / 4834 transactions, never connect to the real database.
  const manyClients=Array.from({length:515},(_,i)=>({
   ...client,id:'synthetic-'+i,folio:'TEST-'+String(i+1),name:'Cliente '+i,
@@ -211,6 +271,17 @@
  trigger('open-alerts');load('collector','agent-b',{...fixture,clients:[]});
  assert.match(rows.innerHTML,/No hay notificaciones pendientes/);
  window.MezaApp.clearSessionData();assert.ok(!dialog.open);assert.equal(rows.innerHTML,'');
+ const routesFixture={...fixture,clients:[{...sampleClients[0],address:'Prueba 1, Melaque'},{...sampleClients[1],address:'Ejemplo 2, Jaluco'}]};
+ load('collector','agent-b',routesFixture);trigger('go-routes');
+ assert.equal(window.__interactionQA.getView(),'routes');trigger('route-day',{value:'0'});
+ assert.match(node('#view').innerHTML,/Prueba 1, Melaque/);
+ assert.doesNotMatch(node('#view').innerHTML,/Ejemplo 2, Jaluco/);
+ trigger('route-visit',{id:'case-0'});
+ assert.equal(node('#visitClient').value,'case-0');trigger('close-modal');
+ trigger('route-filter',{value:'review'});assert.match(node('#view').innerHTML,/Todas las localidades/);
+ trigger('route-day',{value:'4'});assert.match(node('#view').innerHTML,/Viernes ·/);
+ trigger('go-operations');assert.match(node('#view').innerHTML,/route-kpi/);
+ window.MezaApp.clearSessionData();assert.equal(node('#view').innerHTML,'');
  console.log('CONTROL360_ALERTS_TESTS_PASSED');
  console.log('CONTROL360_CLICK_INTERACTION_TESTS_PASSED');
 })();
