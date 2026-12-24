@@ -1745,9 +1745,12 @@ function whatsappMessage(c,t){
  const lines=['Hola, '+c.name+'. Somos Novedades Meza.'];
  if(c.folio)lines.push('Folio de tarjeta: '+c.folio);
  if(t){
-  lines.push((t.type==='initial'?'Enganche':'Abono')+' recibido: '+fmt(t.amount),'Fecha: '+humanDate(t.at),'Recibo: '+(t.folioRecibo||t.id));
-  const remaining=t.rawMovement?.saldoRestante;
-  if(Number.isFinite(remaining))lines.push('Saldo después del pago: '+fmt(remaining));
+  lines.push('Fecha: '+humanDate(t.at),'Recibo: '+(t.folioRecibo||t.id));
+  const previous=t.rawMovement?.saldoAnterior??t.previousBalance;
+  const remaining=t.rawMovement?.saldoRestante??t.remainingBalance;
+  if(Number.isFinite(previous))lines.push('Saldo anterior: '+fmt(previous));
+  lines.push((t.type==='initial'?'Enganche':'Abono')+' recibido: '+fmt(t.amount));
+  if(Number.isFinite(remaining))lines.push('Saldo restante: '+fmt(remaining));
   lines.push('¡Gracias por tu pago!');
  }else{
   const due=balance(c);
