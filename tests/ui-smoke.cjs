@@ -172,5 +172,45 @@
  assert.equal(elements.get('#breadCurrent').textContent,'Clientes y cartera','La vista no se actualizó después del click.');
  assert.equal(elements.get('#mobilePageTitle').textContent,'Clientes y cartera','El encabezado móvil no se actualizó.');
  const moreButton={dataset:{action:'mobile-menu'},closest(selector){return selector==='[data-action]'?this:null;}};click({target:moreButton});assert.ok(elements.get('#sidebar').classList.contains('open'),'El botón Más debe abrir todas las secciones.');
+ // La campana no debe ser otro botón de navegación a la agenda.
+ const bellTag=html.match(/<button[^>]*id="opsAlertBtn"[^>]*>/)?.[0]||'';
+ assert.match(bellTag,/data-action="open-alerts"/);assert.doesNotMatch(bellTag,/data-view=/);
+ const node=q=>document.querySelector(q),dialog=node('#opsAlertDialog'),rows=node('#opsAlertRows'),query=node('#opsAlertSearch');
+ dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;};
+ function trigger(action,extras={}){
+  const target={dataset:{action,...extras},closest(q){return q==='[data-action]'?this:null;}};
+  click({target});
+ }
+ const sampleUser={id:'agent-b',name:'Equipo de prueba',role:'Cobrador',access:'active',gps:'offline',route:'Centro',color:'#555'};
+ const sampleClients=Array.from({length:107},(_,i)=>({id:'case-'+i,folio:String(i+1).padStart(2,'0'),name:i===0?'Ángeles <Prueba>':'Cliente '+i,total:600,down:0,weekly:60,collectorId:i===0?'agent-b':'other',createdAt:'2025-01-01'}));
+ const lateTask={id:'old-visit',collectorId:'other',clientId:'case-3',title:'Visita de prueba',due:'2025-01-01',status:'pending',time:'09:00'};
+ const fixture={collectors:[sampleUser],clients:[...sampleClients,{...sampleClients[0],id:'arch',archived:true},{...sampleClients[0],id:'del',deleted:true}],tasks:[lateTask],tx:[],audit:[],meta:{}};
+ const load=(role,user,record=fixture)=>window.MezaApp.applyRemoteData(record,role,user);
+ const search=value=>{query.id='opsAlertSearch';query.value=value;handlers.input[0]({target:query});};
+ load('admin','test-admin');trigger('open-alerts');
+ assert.ok(dialog.open);assert.equal(window.__interactionQA.getView(),'clients');
+ assert.equal(node('#opsAlertBadge').textContent,'99+');assert.equal(node('#opsAlertTotal').textContent,'109');
+ assert.equal(node('#opsAlertRange').textContent,'1–20 de 109');
+ assert.match(rows.innerHTML,/data-action="task-edit"/);
+ trigger('page-alerts',{value:'1'});assert.equal(node('#opsAlertRange').textContent,'21–40 de 109');
+ trigger('filter-alerts',{value:'client'});assert.equal(node('#opsAlertRange').textContent,'1–20 de 107');
+ for(let i=0;i<5;i++)trigger('page-alerts',{value:'1'});
+ assert.equal(node('#opsAlertRange').textContent,'101–107 de 107');assert.equal(node('#opsAlertNext').disabled,true);
+ search('1');assert.equal(node('#opsAlertRange').textContent,'1–1 de 1');
+ search('angeles');assert.match(rows.innerHTML,/Ángeles &lt;Prueba&gt;/);assert.doesNotMatch(rows.innerHTML,/<Prueba>/);
+ search('inexistente');assert.match(rows.innerHTML,/Sin resultados/);search('');
+ trigger('filter-alerts',{value:'gps'});assert.match(rows.innerHTML,/data-action="gps-focus"/);
+ trigger('go-operations',{alertLink:'true'});assert.equal(dialog.open,false);assert.equal(window.__interactionQA.getView(),'operations');
+ assert.match(node('#view').innerHTML,/Ver todas las notificaciones/);
+ trigger('open-alerts');assert.ok(dialog.open);trigger('close-alerts');assert.equal(dialog.open,false);
+ load('collector','agent-b');trigger('open-alerts');
+ assert.equal(node('#opsAlertTotal').textContent,'1');assert.equal(node('#opsAlertGps').hidden,true);
+ assert.match(rows.innerHTML,/data-id="case-0"/);assert.doesNotMatch(rows.innerHTML,/gps-focus|task-edit|Cliente 1/);
+ trigger('client-detail',{id:'case-0',alertLink:'true'});
+ assert.ok(!dialog.open&&node('#detailDrawer').classList.contains('show'));trigger('close-drawer');
+ trigger('open-alerts');load('collector','agent-b',{...fixture,clients:[]});
+ assert.match(rows.innerHTML,/No hay notificaciones pendientes/);
+ window.MezaApp.clearSessionData();assert.ok(!dialog.open);assert.equal(rows.innerHTML,'');
+ console.log('CONTROL360_ALERTS_TESTS_PASSED');
  console.log('CONTROL360_CLICK_INTERACTION_TESTS_PASSED');
 })();
