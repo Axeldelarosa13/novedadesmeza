@@ -610,11 +610,33 @@ else{
   catch(e){showGate('No se pudo inicializar Firebase: '+e.message);status('ERROR FIREBASE',false);}
 }
 $('#firebaseLoginForm')?.addEventListener('submit',submitLogin);
-$('#firebaseResetButton')?.addEventListener('click',async()=>{
-  if(!authReady||loginInProgress||logoutInProgress||!auth)return;
-  const email=$('#firebaseLoginEmail')?.value.trim()||'';if(!email)return showGate('Escribe primero tu correo para enviar el enlace.');
-  try{await sendPasswordResetEmail(auth,email);showGate('Si la cuenta existe, Firebase enviará un enlace para restablecer la contraseña.');}
-  catch(e){showGate(friendlyAuthError(e));}
+$('#firebaseResetButton')?.addEventListener('click',async event=>{
+  const button=event.currentTarget;
+  if(!authReady||loginInProgress||logoutInProgress||isAuthenticated||!auth||button.disabled)return;
+  const input=$('#firebaseLoginEmail'),email=input?.value.trim()||'';
+  if(!email||!input.checkValidity()){
+    input?.focus();
+    return showGate('Escribe el correo de tu cuenta de Control 360 para recibir el enlace.');
+  }
+  const previousLanguage=auth.languageCode,attempt=sessionEpoch;
+  const result='Si el correo está registrado en Control 360, recibirás un enlace para crear una nueva contraseña. Revisa también la carpeta de correo no deseado.';
+  const stillHere=()=>attempt===sessionEpoch&&authReady&&!isAuthenticated&&!loginInProgress&&!logoutInProgress;
+  button.disabled=true;
+  showGate('Solicitando el enlace de recuperación…');
+  try{
+    auth.languageCode='es';
+    await sendPasswordResetEmail(auth,email);
+    if(stillHere())showGate(result);
+  }catch(e){
+    if(stillHere()){
+      if(e?.code==='auth/user-not-found'||e?.code==='auth/user-disabled')showGate(result);
+      else if(['auth/invalid-email','auth/network-request-failed','auth/too-many-requests'].includes(e?.code))showGate(friendlyAuthError(e));
+      else showGate('No se pudo solicitar el enlace. Inténtalo de nuevo en unos minutos.');
+    }
+  }finally{
+    auth.languageCode=previousLanguage;
+    if(stillHere())button.disabled=false;
+  }
 });
 
 // Do not restore an unlocked screen from the browser's back/forward cache.
