@@ -1766,6 +1766,68 @@ function openClientWhatsapp(id,value){
  if(!window.confirm('¿Abrir WhatsApp para '+c.name+' al +52 '+phone[1]+'? Revisa el mensaje antes de enviarlo.'))return;
  window.open('https://wa.me/52'+phone[1]+'?text='+(value||encodeURIComponent(whatsappMessage(c))),'_blank','noopener,noreferrer');
 }
+function correctionList(){
+ return data.audit.filter(a=>a.payment&&['solicitud_abono','correccion_abono'].includes(a.action))
+ .sort((a,b)=>Number(b.status==='Pendiente')-Number(a.status==='Pendiente')||String(b.at).localeCompare(String(a.at)));
+}
+function correctionInbox(){
+ const rows=correctionList();
+ openModal('Correcciones de abonos','Para corregir un pago, abre su ticket en el historial del cliente.',
+ rows.map((a,i)=>{
+  const p=a.payment,who=collector(a.uid)?.name||a.uid;
+  return `<section class="card" style="padding:14px;margin-bottom:12px;overflow-wrap:anywhere">
+   <strong>${esc(a.status||'Bitácora')} · ${fmt(Number(p.amount))}</strong>
+   <p>${esc([p.folio,p.name,p.item,p.receipt||p.id,p.at,p.by].join(' · '))}</p>
+   <p>${esc(who)} · ${esc(when(a.at))}</p><p>${esc(a.detail)}</p>
+   ${a.resolvedAt?`<p>Edgar · ${esc(when(a.resolvedAt))} · ${esc(a.resolution)}</p>`:''}
+   ${isAdminMode()&&a.status==='Pendiente'?`<button class="btn primary" data-review="${i}">Revisar solicitud</button>`:''}</section>`;
+ }).join('')||'<p>Aún no hay solicitudes.</p>');
+ $('#modalBody').querySelectorAll('[data-review]').forEach(b=>b.onclick=()=>{
+   const a=rows[Number(b.dataset.review)];
+   const t=data.tx.find(x=>x.id===a.payment.id&&x.clientId===a.clientId&&x.ownerUid===a.payment.owner);
+   if(!t||!window.MezaFirebase.identicalPayment(window.MezaFirebase.paymentSnapshot(t,client(t.clientId)),a.payment))
+     return toast('El pago ya cambió. Revisa el historial.','error');
+   correctionForm(t,a);
+ });
+}
+function correctionForm(t,request){
+ if(!t||t.type!=='payment'||!t.ledgerSource)return toast('Actualiza el historial para consultar el ticket.','error');
+ const c=client(t.clientId),admin=isAdminMode(),api=window.MezaFirebase;
+ const p=api.paymentSnapshot(t,c);
+ const options=admin?(request?[['approve','Autorizar cancelación'],['reject','Rechazar solicitud']]:[['cancel','Cancelar abono'],['move','Cambiar de folio']]):[['request','Solicitar cancelación']];
+ const label=d=>[d.folio,d.name,d.item,d.id].join(' · ');
+ const destinations=admin&&!request?data.clients.filter(d=>d.id!==c.id&&!d.archived&&!d.deleted&&balance(d)>=t.amount).sort((a,b)=>label(a).localeCompare(label(b),'es',{numeric:true})):[];
+ openModal('Corregir abono',label(c),
+ `<p><strong>${fmt(t.amount)}</strong> · ${esc(t.at)} · ${esc(p.by)} · ${esc(p.receipt||p.id)}</p>
+ ${request?`<p>Solicitud de ${esc(collector(request.uid)?.name||request.uid)} · ${esc(request.detail)}</p>`:''}
+ <label class="input-label">Acción<select class="select" id="fixKind">${options.map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></label>
+ <div id="fixDest" hidden><label class="input-label">Tarjeta con saldo suficiente<select id="fixTarget" class="select" style="max-width:100%"><option value="">Selecciona el folio correcto</option>${destinations.map((d,i)=>`<option value="${i}">${esc(label(d))} · ${fmt(balance(d))}</option>`).join('')}</select></label></div>
+ <label class="input-label">Motivo obligatorio<input class="field" maxlength="240" id="fixReason"></label>
+ <p class="notice" id="fixPreview"></p>
+ <div class="modal-actions"><button class="btn" data-action="close-modal">Volver</button><button class="btn primary" id="fixSave">Confirmar</button></div>`);
+ const kind=$('#fixKind'),target=$('#fixTarget'),save=$('#fixSave'),reason=$('#fixReason');
+ const destination=()=>kind.value==='move'&&target.value!==''?destinations[Number(target.value)]:null;
+ function preview(){
+   const d=destination();
+   $('#fixDest').hidden=kind.value!=='move';
+   $('#fixPreview').textContent=['request','reject'].includes(kind.value)?'Los saldos no cambiarán.':
+     'Saldo de origen después de corregir: '+fmt(balance(c)+t.amount)+(d?' · Nuevo saldo de '+d.name+': '+fmt(balance(d)-t.amount):'');
+   save.textContent=kind.selectedOptions[0].textContent;
+ }
+ kind.onchange=target.onchange=preview;preview();
+ save.onclick=async()=>{
+   const d=destination(),note=reason.value.trim();
+   if(!note||kind.value==='move'&&!d)return toast('Completa los campos de la corrección.','error');
+   if(!confirm(save.textContent+' · '+fmt(t.amount)+' · '+label(c)+(d?' → '+label(d):'')+'?'))return;
+   save.disabled=true;
+   try{
+     await api.correctPayment({p,kind:kind.value,target:d,request,reason:note});
+     if(save.isConnected)closeModal();
+     toast('Operación confirmada. Consulta Correcciones de abonos.');
+   }catch(e){toast('No se confirmó la operación. '+e.message,'error');}
+   finally{save.disabled=false;}
+ };
+}
 function modalTransaction(id,savedTicket){
  const t=savedTicket||data.tx.find(x=>x.id===id);
  if(!t||!['payment','initial'].includes(t.type))return;
@@ -1773,6 +1835,7 @@ function modalTransaction(id,savedTicket){
  openModal('Vista previa del ticket','Comparte el recibo o selecciona el ancho de tu impresora.',
  `<label class="input-label receipt-size">Tamaño del ticket <select class="select" id="receiptWidth"><option value="58">58 mm</option><option value="80">80 mm</option></select></label>
  ${whatsappButton(client(t.clientId),t)}
+ ${t.type==='payment'?btn(isAdminMode()?'Cancelar o cambiar de folio':'Solicitar cancelación','receipt','fix-payment','btn','data-id="'+esc(t.id)+'"'):''}
  <div id="receiptPreview">${receiptMarkup(t)}</div>
  <div class="modal-actions"><button type="button" class="btn" data-action="close-modal">Cerrar</button><button type="button" class="btn primary" data-action="print-receipt">${ico('printer','sm')} Imprimir ticket</button></div>`);
 }
@@ -1918,7 +1981,7 @@ function render(){
   default:page=renderDashboard();
  }
  if(state.map){try{state.map.remove();}catch(e){}state.map=null;state.mapMarkers={};}
- view.innerHTML=page;
+ view.innerHTML=(['dashboard','clients','cash'].includes(state.view)?'<div style="margin-bottom:12px">'+btn('Correcciones de abonos · '+correctionList().filter(a=>a.status==='Pendiente').length+' pendientes','receipt','fix-inbox')+'</div>':'')+page;
  applyBranding();
  const navView=state.view==='collectorProfile'?'collectors':state.view;
  const names={dashboard:'Resumen general',operations:'Centro operativo',routes:isAdminMode()?'Rutas de cobranza':'Mi ruta',clients:'Clientes y cartera',cash:'Cobranza y cortes',collectors:'Mis cobradores',gps:'Ubicaciones GPS',activity:'Actividad y movimientos',reports:'Reportes y estadísticas',settings:'Configuración'};
@@ -2669,6 +2732,8 @@ function handleAction(button){
   case 'export-report':if(!isAdminMode())return toast('Solo el administrador puede exportar reportes globales.','error');exportTransactions(data.tx.filter(t=>['payment','initial'].includes(t.type)&&t.at.slice(0,10)>=dayOffset(1-state.reportDays)),`Meza_Reporte_${state.reportDays}dias.csv`);break;
   case 'export-backup':if(!isAdminMode())return toast('Solo el administrador puede descargar respaldos.','error');downloadBlob(`Meza_Respaldo_${today()}.json`,JSON.stringify(data,null,2),'application/json');break;
   case 'client-whatsapp':openClientWhatsapp(id,value);break;
+  case 'fix-payment':correctionForm(data.tx.find(x=>x.id===id));break;
+  case 'fix-inbox':correctionInbox();break;
   case 'transaction-detail':modalTransaction(id);break;
   case 'print-receipt':printReceipt();break;
   case 'route-address':requestAdminPin('route-address',id);break;
@@ -2842,6 +2907,6 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 })();
 
 </script>
-<script type="module" src="./firebase-runtime.js?v=recuperacion-es-20261224-1"></script>
+<script type="module" src="./firebase-runtime.js?v=abonos-20261228-1"></script>
 </body>
 </html>
