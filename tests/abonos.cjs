@@ -1,12 +1,12 @@
 const fs=require('node:fs'),assert=require('node:assert/strict');
 const src=fs.readFileSync('firebase-runtime.js','utf8');
 const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
-const {paymentSnapshot,mapTransactions,mapClient,changeLedger}=Function(`
+const {paymentSnapshot,mapTransactions,mapClient,changeLedger,correctionPatch}=Function(`
 const EDGAR_UID='admin',RAMON_EMAIL='old',safeNum=Number;
 ${part('const atDate=', '\n};')}\n};
 ${part('function normalizeMovements','function mapActivity')}
 ${part('function paymentSnapshot','function correctPayment')}
-return {paymentSnapshot,mapTransactions,mapClient,changeLedger}`)();
+return {paymentSnapshot,mapTransactions,mapClient,changeLedger,correctionPatch}`)();
 const pay={monto:-20.25,fecha:'2026-12-22',cobrador:'Ana',metodoPago:'efectivo',folioRecibo:'NM-01'};
 const charge={monto:100,fecha:'2026-12-01'};
 const entries=(card,id='a')=>mapTransactions('admin',id,card,{});
@@ -25,6 +25,9 @@ for(const legacy of [true,false]){
  const low=structuredClone(users);low.admin.clientes.b.movimientos=[{...charge,monto:10}];
  assert.throws(()=>run('move',{},'admin',low));
  for(const kind of ['cancel','approve','reject','move']){
+  const patch=correctionPatch(structuredClone(users),'admin',{...op,kind});
+  assert.deepEqual(Object.keys(patch).sort(),['admin/activity/fix_1','agent/activity/r',...(kind==='reject'?[]:['admin/clientes/a/correccionesAbono/'+p.source+'_'+p.key]),...(kind==='move'?['admin/clientes/b/movimientosNuevos/fix_1']:[])].sort());
+  if(kind==='move')assert.equal(patch['admin/clientes/b/movimientosNuevos/fix_1'].concepto,'Abono');
   const updated=run(kind),cards=updated.admin.clientes;
   assert.equal(balance(cards.a),kind==='reject'?79.75:100);
   assert.equal(balance(cards.b),kind==='move'?79.75:100);
