@@ -1,7 +1,7 @@
 import { firebaseConfig } from './firebase-config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, getIdTokenResult, setPersistence, browserLocalPersistence, inMemoryPersistence } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
-import { getDatabase, ref, get, set, update, onValue, runTransaction } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js';
+import { getDatabase, ref, get, set, update, onValue, onDisconnect, runTransaction } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js';
 
 const PROJECT='novedades-meza-control-360';
 const DB_URL='https://novedades-meza-control-360-default-rtdb.firebaseio.com';
@@ -414,7 +414,7 @@ async function queueWrite(write){
 }
 
 
-// Financial changes only run as Edgar in a single compare-and-swap.
+// Financial changes only run as Edgar in a single multi-path update.
 // Requests in activity are informational. Never execute instructions from them.
 function paymentSnapshot(t,c){
   return {id:t.id,clientId:c.id,owner:c.ownerUid,folio:c.folio,name:c.name,item:c.item,
@@ -460,7 +460,7 @@ function changeLedger(users,actor,op){
     if(!Number.isSafeInteger(cents)||!Number.isSafeInteger(amount)||amount<=0||amount>cents)throw Error('El saldo de destino es insuficiente.');
     const bucket=dest.movimientosNuevos??={};
     if(bucket[stamp]||Array.isArray(bucket))throw Error('No se puede confirmar el destino.');
-    bucket[stamp]={...original,control360Id:stamp,saldoAnterior:cents/100,saldoRestante:(cents-amount)/100};
+    bucket[stamp]={...original,monto:-amount/100,concepto:String(original.concepto||"Abono"),fecha:String(original.fecha||p.at.slice(0,10)),tipoPago:"payment",control360Id:stamp,saldoAnterior:cents/100,saldoRestante:(cents-amount)/100};
     detail+=' → '+target.folio+' · '+target.name+' · '+target.item;
   }
   if(kind!=='reject'){
@@ -476,6 +476,47 @@ function changeLedger(users,actor,op){
     payment:p,kind,reason,original,requests:pending.filter(x=>x.a.resolver===actor).map(x=>({uid:x.uid,id:x.id,reason:x.a.detail,at:x.a.at})),
     ...(kind==='move'?{destination:{id:target.id,owner:target.ownerUid,folio:target.folio}}:{})};
   return users;
+}
+// Only send leaves authorized by the production rules. Never replace users or a card.
+function correctionPatch(users,uid,op){
+  const {p,stamp,kind,target}=op;
+  changeLedger(users,uid,op);
+  const audit=users[uid].activity[stamp];
+  const patch={[uid+'/activity/'+stamp]:audit};
+  for(const r of audit.requests){
+    patch[r.uid+'/activity/'+r.id]=users[r.uid].activity[r.id];
+  }
+  if(kind!=='reject'){
+    patch[p.owner+'/clientes/'+p.clientId+'/correccionesAbono/'+p.source+'_'+p.key]=stamp;
+  }
+  if(kind==='move'){
+    patch[target.ownerUid+'/clientes/'+target.id+'/movimientosNuevos/'+stamp]=
+      users[target.ownerUid].clientes[target.id].movimientosNuevos[stamp];
+  }
+  return patch;
+}
+async function applyCorrection(uid,op){
+  // Serialize Edgar's devices. A disconnect can release only its own reservation.
+  const path=uid+'/settings/correctionLocks',lock=rootRef('users/'+path);
+  const mine=path+'/'+op.stamp,ownRef=rootRef('users/'+mine);
+  const release=onDisconnect(ownRef);
+  await release.remove();
+  let acquired=false;
+  try{
+    const claim=await runTransaction(lock,old=>old===null?{[op.stamp]:true}:undefined,{applyLocally:false});
+    if(!claim.committed)throw Error('Hay una corrección en curso. Intenta de nuevo al terminar.');
+    acquired=true;
+    const users=(await get(rootRef('users'))).val();
+    if(!users?.[uid]?.settings?.correctionLocks?.[op.stamp]||currentUser?.uid!==uid||currentRole!=='admin')
+      throw Error('Se perdió la sesión de corrección.');
+    const patch=correctionPatch(users,uid,op);
+    patch[mine]=null;
+    await update(rootRef('users'),patch);
+    acquired=false;
+  }finally{
+    if(acquired)await set(ownRef,null);
+    release.cancel().catch(()=>{});
+  }
 }
 function correctPayment(op){
   return queueWrite(async()=>{
@@ -494,8 +535,7 @@ function correctPayment(op){
       if(!r.committed)throw Error('Ya existe una solicitud pendiente.');
     }else{
       if(currentRole!=='admin'||uid!==EDGAR_UID)throw Error('Solo Edgar puede resolver abonos.');
-      const r=await runTransaction(rootRef('users'),users=>users?changeLedger(users,uid,{...op,at,stamp}):undefined,{applyLocally:false});
-      if(!r.committed)throw Error('Actualiza la cartera antes de continuar.');
+      await applyCorrection(uid,{...op,at,stamp});
     }
     scheduleRealtimeRefresh();
   });
