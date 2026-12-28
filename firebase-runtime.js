@@ -66,7 +66,7 @@ function newMovementEntries(raw){
 function allClientMovementEntries(c){
   const legacy=normalizeMovements(c.movimientos).map((movement,index)=>({movement,source:'legacy',key:String(index),index}));
   const added=newMovementEntries(c.movimientosNuevos).map(({key,movement})=>({movement,source:'new',key,index:null}));
-  return [...legacy,...added];
+  return [...legacy,...added].filter(e=>e.movement&&!c.correccionesAbono?.[e.source+'_'+e.key]);
 }
 function mapClient(ownerUid,clientId,c,usersByUid){
   const movements=allClientMovementEntries(c);
@@ -93,7 +93,7 @@ function mapActivity(users){
   for(const [uid,u] of Object.entries(users||{})){
     if(uid===RAMON_UID)continue;
     const activity=u?.activity||{};
-    for(const [id,a] of Object.entries(activity))out.push({id,collectorId:a.collectorId||uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null,actorUid:a.actorUid||uid});
+    for(const [id,a] of Object.entries(activity))out.push({id,uid,payment:a.payment,status:a.status,resolvedAt:a.resolvedAt,resolution:a.resolution,collectorId:a.collectorId||uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null,actorUid:a.actorUid||uid});
   }
   return out.sort((a,b)=>String(b.at).localeCompare(String(a.at)));
 }
@@ -150,11 +150,11 @@ async function loadCollectorData(uid){
     }));
     for(const item of batch.filter(Boolean)){
       clients.push(mapClient(item.owner,item.cid,item.val,{}));
-      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[RAMON_EMAIL]:EDGAR_UID,[EDGAR_EMAIL]:EDGAR_UID}));
+      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[collector.email.toLowerCase()]:uid,[RAMON_EMAIL]:EDGAR_UID,[EDGAR_EMAIL]:EDGAR_UID}));
     }
   }
   const [taskSnap,activitySnap,brandSnap]=await Promise.all([get(rootRef(`users/${uid}/tasks`)),get(rootRef(`users/${uid}/activity`)),get(rootRef('publicConfig/brand'))]);
-  const result={collectors:[collector],clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit:Object.entries(activitySnap.val()||{}).map(([id,a])=>({id,collectorId:uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null})),tasks:Object.entries(taskSnap.val()||{}).map(([id,t])=>({id,collectorId:uid,...t})),meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador',...(brandSnap.val()||{})},security:{pinConfigured:false}}};
+  const result={collectors:[collector],clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit:Object.entries(activitySnap.val()||{}).map(([id,a])=>({id,uid,payment:a.payment,status:a.status,resolvedAt:a.resolvedAt,resolution:a.resolution,collectorId:uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null})),tasks:Object.entries(taskSnap.val()||{}).map(([id,t])=>({id,collectorId:uid,...t})),meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador',...(brandSnap.val()||{})},security:{pinConfigured:false}}};
   return result;
 }
 // Only a successful password submission for this page can activate the application.
@@ -245,6 +245,7 @@ function subscribeRealtime(){
     listen('users',snap=>{latestAdminSnapshot=snap;scheduleRealtimeRefresh();});
     listen('publicConfig/brand',snap=>{latestBrand=snap.val();scheduleRealtimeRefresh();});
   }else{
+    listen('users/'+uid+'/activity',()=>scheduleRealtimeRefresh());
     listen('users/'+uid+'/assignedClients',snap=>{
       attachCollectorClientListeners(uid,snap.val()||{},epoch);
       scheduleRealtimeRefresh();
@@ -410,6 +411,94 @@ async function queueWrite(write){
     if(realtimePending)scheduleRealtimeRefresh();
   });
   return saveChain;
+}
+
+
+// Financial changes only run as Edgar in a single compare-and-swap.
+// Requests in activity are informational. Never execute instructions from them.
+function paymentSnapshot(t,c){
+  return {id:t.id,clientId:c.id,owner:c.ownerUid,folio:c.folio,name:c.name,item:c.item,
+    amount:t.amount,at:t.at,receipt:t.folioRecibo,source:t.ledgerSource,key:t.eventKey??t.legacyIndex,
+    by:String(t.rawMovement.cobradorNombre||t.rawMovement.cobrador||t.rawMovement.cobradorEmail||'Sin dato'),
+    email:t.rawMovement.cobradorEmail||'',method:t.method};
+}
+function identicalPayment(a,b){
+  return !!a&&!!b&&Object.keys(a).every(k=>a[k]===b[k]);
+}
+function checkPayment(card,p){
+  if(!card||card.deleted||card.archivada)throw Error('Revisa que la tarjeta esté activa.');
+  const t=mapTransactions(p.owner,p.clientId,card,{}).filter(x=>x.id===p.id);
+  if(t.length!==1||t[0].type!=='payment'||!(t[0].rawMovement.monto<0)||
+    !identicalPayment(paymentSnapshot(t[0],mapClient(p.owner,p.clientId,card,{})),p))
+    throw Error('El abono cambió o ya fue corregido. Actualiza el historial.');
+  return t[0].rawMovement;
+}
+function changeLedger(users,actor,op){
+  if(actor!==EDGAR_UID||users[actor]?.profile?.accessStatus!=='active'||users[actor].profile.accountDeleted)throw Error('Se requiere a Edgar.');
+  const {p,target,kind,reason,request,stamp,at}=op;
+  const admin=users[actor],log=admin.activity??={};
+  if(log[stamp]||!['cancel','move','approve','reject'].includes(kind)||!reason.trim()||reason.length>240)throw Error('Revisa la operación y el motivo.');
+  const card=users[p.owner]?.clientes?.[p.clientId];
+  const original=checkPayment(card,p);
+  const pending=[];
+  for(const [uid,u] of Object.entries(users)){
+    for(const [id,a] of Object.entries(u.activity||{})){
+      if(a?.action==='solicitud_abono'&&a.status==='Pendiente'&&identicalPayment(p,a.payment))pending.push({uid,id,a});
+    }
+  }
+  const review=['approve','reject'].includes(kind);
+  const selected=pending.find(x=>x.uid===request?.uid&&x.id===request?.id&&x.a.detail===request?.detail&&x.a.at===request?.at);
+  if(review&&!selected)throw Error('La solicitud ya cambió. Abre de nuevo la bandeja.');
+  const label={move:'Cambio de folio',cancel:'Cancelación',approve:'Cancelación autorizada',reject:'Solicitud rechazada'}[kind];
+  let detail=label+' · '+p.folio+' · '+p.name+' · $'+p.amount+' · '+p.by+' · '+p.at+' · '+reason;
+  if(kind==='move'){
+    const dest=users[target.ownerUid]?.clientes?.[target.id];
+    if(!dest||dest===card||dest.deleted||dest.archivada||String(dest.folio??'')!==target.folio||dest.nombre!==target.name||(dest.producto||'')!==target.item)
+      throw Error('Verifica la tarjeta de destino.');
+    const cents=allClientMovementEntries(dest).reduce((n,e)=>n+Math.round(Number(e.movement.monto)*100),0);
+    const amount=Math.round(p.amount*100);
+    if(!Number.isSafeInteger(cents)||!Number.isSafeInteger(amount)||amount<=0||amount>cents)throw Error('El saldo de destino es insuficiente.');
+    const bucket=dest.movimientosNuevos??={};
+    if(bucket[stamp]||Array.isArray(bucket))throw Error('No se puede confirmar el destino.');
+    bucket[stamp]={...original,control360Id:stamp,saldoAnterior:cents/100,saldoRestante:(cents-amount)/100};
+    detail+=' → '+target.folio+' · '+target.name+' · '+target.item;
+  }
+  if(kind!=='reject'){
+    const marks=card.correccionesAbono??={};
+    marks[p.source+'_'+p.key]=stamp;
+  }
+  for(const x of pending){
+    if(kind==='reject'&&x!==selected)continue;
+    x.a.status=kind==='reject'?'Rechazada':kind==='move'?'Reasignada':'Autorizada';
+    Object.assign(x.a,{resolvedAt:at,resolver:actor,resolution:reason});
+  }
+  log[stamp]={action:'correccion_abono',clientId:p.clientId,collectorId:actor,actorUid:actor,at,detail,
+    payment:p,kind,reason,original,requests:pending.filter(x=>x.a.resolver===actor).map(x=>({uid:x.uid,id:x.id,reason:x.a.detail,at:x.a.at})),
+    ...(kind==='move'?{destination:{id:target.id,owner:target.ownerUid,folio:target.folio}}:{})};
+  return users;
+}
+function correctPayment(op){
+  return queueWrite(async()=>{
+    const uid=currentUser.uid,p=op.p,at=new Date().toISOString(),stamp='fix_'+crypto.randomUUID();
+    if(!op.reason.trim()||op.reason.length>240)throw Error('Indica el motivo.');
+    if(op.kind==='request'){
+      const card=(await get(rootRef('users/'+p.owner+'/clientes/'+p.clientId))).val();
+      checkPayment(card,p);
+      if(currentRole!=='collector'||(card.currentAssignedCollectorUid||card.assignedCollectorUid||p.owner)!==uid)throw Error('Revisa la cartera asignada.');
+      const activity=rootRef('users/'+uid+'/activity');
+      const previous=Object.values((await get(activity)).val()||{}).filter(a=>a?.action==='solicitud_abono'&&identicalPayment(p,a.payment));
+      if(previous.some(a=>a.status==='Pendiente'))throw Error('Ya existe una solicitud pendiente.');
+      const key='req_'+encodeURIComponent(JSON.stringify([p.owner,p.clientId,p.source,p.key,previous.length])).replaceAll('.','%2E');
+      const entry=rootRef('users/'+uid+'/activity/'+key);
+      const r=await runTransaction(entry,old=>old===null?{action:'solicitud_abono',clientId:p.clientId,collectorId:uid,actorUid:uid,at,createdAt:at,detail:op.reason,payment:p,status:'Pendiente'}:undefined,{applyLocally:false});
+      if(!r.committed)throw Error('Ya existe una solicitud pendiente.');
+    }else{
+      if(currentRole!=='admin'||uid!==EDGAR_UID)throw Error('Solo Edgar puede resolver abonos.');
+      const r=await runTransaction(rootRef('users'),users=>users?changeLedger(users,uid,{...op,at,stamp}):undefined,{applyLocally:false});
+      if(!r.committed)throw Error('Actualiza la cartera antes de continuar.');
+    }
+    scheduleRealtimeRefresh();
+  });
 }
 function registerPayment(client,tx){
   return queueWrite(async()=>{
@@ -600,7 +689,7 @@ function friendlyAuthError(error){
 }
 
 
-window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,registerPayment,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,correctPayment,paymentSnapshot,identicalPayment,registerPayment,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
 
 window.MezaApp?.setLoginLogo();
 setBusy(true);
