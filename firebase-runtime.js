@@ -68,8 +68,7 @@ function allClientMovementEntries(c){
   const added=newMovementEntries(c.movimientosNuevos).map(({key,movement})=>({movement,source:'new',key,index:null}));
   return [...legacy,...added].filter(e=>e.movement&&!c.correccionesAbono?.[e.source+'_'+e.key]);
 }
-function mapClient(ownerUid,clientId,c,usersByUid){
-  const movements=allClientMovementEntries(c);
+function mapClient(ownerUid,clientId,c,usersByUid,movements=allClientMovementEntries(c)){
   const total=movements.reduce((sum,item)=>sum+Math.max(0,safeNum(item.movement?.monto)),0);
   const assigned=c.currentAssignedCollectorUid||c.assignedCollectorUid||ownerUid;
   return {
@@ -80,8 +79,8 @@ function mapClient(ownerUid,clientId,c,usersByUid){
     movementCount:movements.length
   };
 }
-function mapTransactions(ownerUid,clientId,c,collectorByEmail){
-  return allClientMovementEntries(c).map(({movement:m,source,key,index})=>{
+function mapTransactions(ownerUid,clientId,c,collectorByEmail,movements=allClientMovementEntries(c)){
+  return movements.map(({movement:m,source,key,index})=>{
     const rawAmount=safeNum(m?.monto),type=movementType(m),legacyCollector=String(m?.cobrador||''),email=m?.cobradorEmail||(legacyCollector.includes('@')?legacyCollector:'');
     const collectorId=email? (email.toLowerCase()===RAMON_EMAIL.toLowerCase()?EDGAR_UID:(collectorByEmail[email.toLowerCase()]||'')) : '';
     const id=m?.control360Id||(source==='legacy'?`legacy_${clientId}_${index}`:`new_${clientId}_${key}`);
@@ -113,8 +112,9 @@ function buildData(users,role,uid){
   if(role==='admin'){
     for(const [owner,u] of Object.entries(users||{})){
       for(const [cid,c] of Object.entries(u?.clientes||{})){
-        clients.push(mapClient(owner,cid,c,users));
-        tx.push(...mapTransactions(owner,cid,c,collectorByEmail));
+        const movements=allClientMovementEntries(c);
+        clients.push(mapClient(owner,cid,c,users,movements));
+        tx.push(...mapTransactions(owner,cid,c,collectorByEmail,movements));
       }
     }
   }
@@ -134,30 +134,42 @@ function adminDataFromSnapshot(snap,brandValue,uid){
   result.meta.security.pinConfigured=!!(settings.securityPinSalt&&settings.securityPinHash);
   return result;
 }
-async function loadCollectorData(uid){
-  const [profileSnap,locationSnap,indexSnap]=await Promise.all([
-    get(rootRef(`users/${uid}/profile`)),get(rootRef(`users/${uid}/location`)),get(rootRef(`users/${uid}/assignedClients`))
-  ]);
-  const profile=profileSnap.val()||{},location=locationSnap.val()||{},index=indexSnap.val()||{};
-  const collector=mapUser(uid,{profile,location},{[uid]:'collector'});
-  const clients=[],tx=[];
-  const refs=Object.entries(index);
-  for(let i=0;i<refs.length;i+=20){
-    const batch=await Promise.all(refs.slice(i,i+20).map(async([cid,ownerValue])=>{
+// Use a bounded worker pool rather than waiting for the slowest request in every batch.
+// Results keep the assignment index order; incomplete reads still fail the whole load.
+async function readAssignedClients(index){
+  const entries=Object.entries(index||{}),results=new Array(entries.length);
+  let next=0;
+  await Promise.all(Array.from({length:Math.min(20,entries.length)},async()=>{
+    while(next<entries.length){
+      const position=next++;
+      const [cid,ownerValue]=entries[position];
       const owner=typeof ownerValue==='string'?ownerValue:(ownerValue?.ownerUid||EDGAR_UID);
       const snap=await get(rootRef(`users/${owner}/clientes/${cid}`));
-      return snap.exists()?{owner,cid,val:snap.val()}:null;
-    }));
-    for(const item of batch.filter(Boolean)){
-      clients.push(mapClient(item.owner,item.cid,item.val,{}));
-      tx.push(...mapTransactions(item.owner,item.cid,item.val,{[collector.email.toLowerCase()]:uid,[RAMON_EMAIL]:EDGAR_UID,[EDGAR_EMAIL]:EDGAR_UID}));
+      results[position]=snap.exists()?{owner,cid,val:snap.val()}:null;
     }
+  }));
+  return results.filter(Boolean);
+}
+async function loadCollectorData(uid,verifiedProfile=null){
+  // Independent reads run together. Only the assignment index gates client reads.
+  const assignedPromise=get(rootRef(`users/${uid}/assignedClients`)).then(snap=>readAssignedClients(snap.val()||{}));
+  const [profile,locationSnap,items,taskSnap,activitySnap,brandSnap]=await Promise.all([
+    verifiedProfile?Promise.resolve(verifiedProfile):get(rootRef(`users/${uid}/profile`)).then(snap=>snap.val()||{}),
+    get(rootRef(`users/${uid}/location`)),assignedPromise,
+    get(rootRef(`users/${uid}/tasks`)),get(rootRef(`users/${uid}/activity`)),get(rootRef('publicConfig/brand'))
+  ]);
+  const collector=mapUser(uid,{profile,location:locationSnap.val()||{}},{[uid]:'collector'});
+  const clients=[],tx=[];
+  const collectorByEmail={[collector.email.toLowerCase()]:uid,[RAMON_EMAIL]:EDGAR_UID,[EDGAR_EMAIL]:EDGAR_UID};
+  for(const item of items){
+    const movements=allClientMovementEntries(item.val);
+    clients.push(mapClient(item.owner,item.cid,item.val,{},movements));
+    tx.push(...mapTransactions(item.owner,item.cid,item.val,collectorByEmail,movements));
   }
-  const [taskSnap,activitySnap,brandSnap]=await Promise.all([get(rootRef(`users/${uid}/tasks`)),get(rootRef(`users/${uid}/activity`)),get(rootRef('publicConfig/brand'))]);
   const result={collectors:[collector],clients,tx:tx.sort((a,b)=>b.at.localeCompare(a.at)),audit:Object.entries(activitySnap.val()||{}).map(([id,a])=>({id,uid,payment:a.payment,status:a.status,resolvedAt:a.resolvedAt,resolution:a.resolution,collectorId:uid,clientId:a.clientId||null,action:a.action||'nota',at:a.at||new Date().toISOString(),detail:a.detail||'',amount:null})),tasks:Object.entries(taskSnap.val()||{}).map(([id,t])=>({id,collectorId:uid,...t})),meta:{created:Date.now(),version:4,brand:{name:'Novedades Meza',tag:'CONTROL 360',tagline:'Panel administrativo y supervisión de cobranza',logo:'',adminName:'Edgar Meza',adminRole:'Administrador',...(brandSnap.val()||{})},security:{pinConfigured:false}}};
   return result;
 }
-// Only a successful password submission for this page can activate the application.
+// A signed-in user must pass role and active-profile checks before the application unlocks.
 function assertLoginAttempt(user,attempt){
   if(attempt!==sessionEpoch||!loginInProgress||logoutInProgress||auth?.currentUser?.uid!==user.uid)
     throw new Error('La sesión cambió durante la validación. Vuelve a iniciar sesión.');
@@ -165,19 +177,24 @@ function assertLoginAttempt(user,attempt){
 async function activateUser(user,attempt){
   assertLoginAttempt(user,attempt);
   if(user.uid===RAMON_UID)throw new Error('Esta cuenta fue deshabilitada. Toda la cartera y operación quedó consolidada bajo Edgar.');
+  const uid=user.uid;
+  // Read only the signed-in user's profile while the mandatory token refresh runs.
+  // If it was denied during a token refresh, retry after claims are validated.
+  const profileRead=get(rootRef(`users/${uid}/profile`)).then(snap=>({snap}),error=>({error}));
   const token=await getIdTokenResult(user,true);
   assertLoginAttempt(user,attempt);
   const role=token.claims?.role;
   if(!['admin','collector'].includes(role))throw new Error('Tu cuenta todavía no tiene un rol autorizado. El administrador debe ejecutar el configurador de cuentas.');
-  const uid=user.uid;
-  const profileSnap=await get(rootRef(`users/${uid}/profile`));
+  const profileResult=await profileRead;
+  const profileSnap=profileResult.snap||await get(rootRef(`users/${uid}/profile`));
   assertLoginAttempt(user,attempt);
   const profile=profileSnap.val()||{};
   if(profile.accessStatus!=='active'||profile.accountDeleted===true)throw new Error('Tu acceso está suspendido o no está habilitado. Contacta al administrador.');
   if(role==='admin'&&uid!==EDGAR_UID)throw new Error('El rol administrador no corresponde al UID principal configurado.');
   if(role==='collector'&&uid===EDGAR_UID)throw new Error('El UID principal debe usar el rol administrador.');
   currentUser=user;currentRole=role;
-  const remote=role==='admin'?await loadAdminData():await loadCollectorData(uid);
+  showGate('Cargando cartera y movimientos…');
+  const remote=role==='admin'?await loadAdminData():await loadCollectorData(uid,profile);
   assertLoginAttempt(user,attempt);
   ownerUid=role==='admin'?EDGAR_UID:uid;
   locationSharing=!!remote.collectors.find(c=>c.id===uid)?.locationSharing;
