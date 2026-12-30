@@ -523,7 +523,15 @@
   .alerts-filters .seg-btn[aria-pressed=true]{background:var(--ink);color:var(--card)}
   .alerts-rows{min-height:100px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
   .alert-entry{width:100%;display:grid;grid-template-columns:36px minmax(0,1fr) auto;align-items:center;gap:12px;padding:15px var(--gap);text-align:left;color:inherit;background:transparent;border:none;border-bottom:1px solid var(--line)}
-  .alert-entry:last-child{border-bottom:none}
+  .alert-line{display:flex;align-items:center;border-bottom:1px solid var(--line);padding-right:8px}
+  .alert-line .alert-entry{min-width:0;flex:1;border:0;padding-right:4px}
+  .alert-tools{display:flex;flex-wrap:wrap;justify-content:flex-end;padding:0 var(--gap);border-bottom:1px solid var(--line)}
+  .alert-remove,.alert-tools button{background:transparent;border:none;color:#b34734;min-height:44px;font:700 12px var(--font);cursor:pointer}
+  .alert-remove{width:44px;flex:none;display:grid;place-items:center;border-radius:12px}
+  .alert-remove:hover,.alert-tools button:hover{background:var(--paper)}
+  #restoreAlerts{margin-right:auto;color:var(--ink)}
+  #clearAlerts:disabled{opacity:.5;cursor:default}
+  [data-theme="dark"] .alert-remove,[data-theme="dark"] #clearAlerts{color:#ffad99}
   .alert-entry:hover,.alert-entry:focus-visible{background:var(--paper);outline-offset:-3px}
   .alert-entry .ops-alert-ico{width:36px;height:36px;color:#a6591a;background:#fff0de}
   .alert-entry.alert-task .ops-alert-ico{background:#e3edff;color:#33599e}
@@ -784,6 +792,7 @@
    <button type="button" class="seg-btn" data-action="filter-alerts" data-value="task">Visitas</button>
    <button type="button" class="seg-btn" data-action="filter-alerts" data-value="gps" id="opsAlertGps">GPS</button>
   </div>
+  <div class="alert-tools"><button type="button" id="restoreAlerts" data-action="restore-alerts" hidden>Restaurar todas</button><button type="button" id="clearAlerts" data-action="dismiss-group"></button></div>
   <div id="opsAlertRows" class="alerts-rows"></div>
   <div class="alerts-footer">
    <button type="button" class="btn" data-action="go-operations" data-alert-link="true"><span data-ico="calendar"></span>Ver agenda</button>
@@ -2047,7 +2056,7 @@ function render(){
  $$('.mobile-nav [data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===navView));
  $('#navClientCount').textContent=data.clients.filter(c=>!c.archived&&!c.deleted&&(isAdminMode()||c.collectorId===state.activeCollectorId)).length;
  const taskBadge=$('#navTaskCount');if(taskBadge)taskBadge.textContent=isAdminMode()?openTasks().length:data.tasks.filter(t=>t.collectorId===state.activeCollectorId&&t.status!=='done').length;
- const alertBadge=$('#opsAlertBadge');if(alertBadge){const total=opsAlertCount();alertBadge.textContent=total?(total>99?'99+':String(total)):'';const alertBtn=$('#opsAlertBtn');if(alertBtn){alertBtn.title='Abrir notificaciones ('+total+')';alertBtn.setAttribute('aria-label',alertBtn.title);}}
+ updateAlertBadge();
  $('#navCollectorCount').textContent=data.collectors.length;
  $('#navGpsCount').textContent=data.collectors.filter(c=>gpsStatus(c)==='live').length;
  applyRoleAccess();
@@ -2149,31 +2158,69 @@ function saveVisitFromForm(form){
 
 /* ===== Centro de operaciones: agenda, alertas y supervisión ===== */
 const openTasks=()=>data.tasks.filter(t=>t.status!=='done'&&(isAdminMode()||t.collectorId===state.activeCollectorId));
-const opsAlertList=()=>{
+function updateAlertBadge(){
+ const alertBadge=$('#opsAlertBadge');if(alertBadge){const total=opsAlertCount();alertBadge.textContent=total?(total>99?'99+':String(total)):'';const alertBtn=$('#opsAlertBtn');if(alertBtn){alertBtn.title='Abrir notificaciones ('+total+')';alertBtn.setAttribute('aria-label',alertBtn.title);}}
+}
+const alertStorageKey=()=> 'meza:alerts:v1:'+window.MezaFirebase.uid;
+function dismissedAlerts(){
+ try{return new Map(JSON.parse(localStorage.getItem(alertStorageKey())||'[]'));}
+ catch{return new Map();}
+}
+// The agenda always includes unresolved work. Only the bell uses dismissals.
+function eachAlert(hidden,visit){
+ const admin=isAdminMode(),uid=state.activeCollectorId,day=today();
+ function emit(kind,item,version){
+  const key=kind+'-'+item.id;
+  // Store a change marker instead of balances or coordinates.
+  let marker=0;
+  for(let i=0;i<version.length;i++)marker=(Math.imul(31,marker)+version.charCodeAt(i))>>>0;
+  version=marker;
+  if(hidden?.get(key)!==version)visit(kind,item,version);
+ }
+ for(const t of data.tasks)if(t.status!=='done'&&t.due<day&&(admin||t.collectorId===uid))
+  emit('task',t,JSON.stringify([t.due,t.status,t.collectorId,t.clientId]));
+ for(const c of data.clients)if(!c.archived&&!c.deleted&&(admin||c.collectorId===uid)&&clientStatus(c)==='late'){
+  const last=lastPayment(c.id);
+  emit('client',c,JSON.stringify([last?.id,last?.at,balance(c),c.collectorId]));
+ }
+ if(admin)for(const c of data.collectors)if(gpsStatus(c)!=='live')
+  emit('gps',c,JSON.stringify([gpsStatus(c),c.locationSharing,c.lat,c.lng]));
+}
+function opsAlertList(hidden=null){
  const alerts=[];
- data.tasks.filter(t=>t.status!=='done'&&t.due<today()&&(isAdminMode()||t.collectorId===state.activeCollectorId)).forEach(t=>{
-  const account=client(t.clientId);
+ eachAlert(hidden,(kind,c,version)=>{
+ if(kind==='task'){
+  const t=c,account=client(t.clientId);
   const linked=isAdminMode()||account?.collectorId===state.activeCollectorId?account:null;
-  alerts.push({key:`task-${t.id}`,kind:'task',id:t.id,folio:linked?.folio,priority:0,title:'Visita programada vencida',detail:`${t.title}${linked?' · '+linked.name+' · Folio '+linked.folio:''} · ${shortDate(t.due)} · ${collector(t.collectorId)?.name||'Sin cobrador'}`,action:'task-edit',label:'Reprogramar'});
- });
- data.clients.filter(c=>!c.archived&&!c.deleted&&clientStatus(c)==='late'&&balance(c)>.01&&(isAdminMode()||c.collectorId===state.activeCollectorId)).forEach(c=>{
+  alerts.push({version,key:`task-${t.id}`,kind:'task',id:t.id,folio:linked?.folio,priority:0,title:'Visita programada vencida',detail:`${t.title}${linked?' · '+linked.name+' · Folio '+linked.folio:''} · ${shortDate(t.due)} · ${collector(t.collectorId)?.name||'Sin cobrador'}`,action:'task-edit',label:'Reprogramar'});
+ }else if(kind==='client'){
   const last=lastPayment(c.id);const days=last?Math.max(0,Math.floor((Date.now()-new Date(last.at).getTime())/86400000)):null;
-  alerts.push({key:`client-${c.id}`,kind:'client',id:c.id,folio:c.folio,headline:c.name,priority:1,title:`${c.name} · cuenta por revisar`,detail:`Folio ${c.folio} · ${days===null?'Sin abonos registrados':`${days} días sin abono`} · ${fmt(balance(c))}`,action:'client-detail',label:'Abrir cuenta'});
- });
- if(isAdminMode())data.collectors.filter(c=>gpsStatus(c)!=='live').forEach(c=>{
-  alerts.push({key:`gps-${c.id}`,kind:'gps',id:c.id,priority:2,title:`${c.name} · señal no reciente`,detail:`${gpsStatus(c)==='offline'?'Sin señal':'Señal antigua'} · Última ubicación reportada`,action:'gps-focus',label:'Ver mapa'});
+  alerts.push({version,key:`client-${c.id}`,kind:'client',id:c.id,folio:c.folio,headline:c.name,priority:1,title:`${c.name} · cuenta por revisar`,detail:`Folio ${c.folio} · ${days===null?'Sin abonos registrados':`${days} días sin abono`} · ${fmt(balance(c))}`,action:'client-detail',label:'Abrir cuenta'});
+ }else{
+  alerts.push({version,key:`gps-${c.id}`,kind:'gps',id:c.id,priority:2,title:`${c.name} · señal no reciente`,detail:`${gpsStatus(c)==='offline'?'Sin señal':'Señal antigua'} · Última ubicación reportada`,action:'gps-focus',label:'Ver mapa'});
+ }
  });
  return alerts.sort((a,b)=>a.priority-b.priority||a.title.localeCompare(b.title,'es'));
-};
-// Navigation only needs a count, not hundreds of formatted/sorted alert cards.
-const opsAlertCount=()=>{
- const admin=isAdminMode(),uid=state.activeCollectorId,day=today();
+}
+function opsAlertCount(){
  let count=0;
- for(const t of data.tasks)if(t.status!=='done'&&t.due<day&&(admin||t.collectorId===uid))count++;
- for(const c of data.clients)if(!c.archived&&!c.deleted&&clientStatus(c)==='late'&&balance(c)>.01&&(admin||c.collectorId===uid))count++;
- if(admin)for(const c of data.collectors)if(gpsStatus(c)!=='live')count++;
+ eachAlert(dismissedAlerts(),()=>count++);
  return count;
-};
+}
+function changeAlerts(action,key){
+ if(!window.MezaFirebase?.isAuthenticated||!$('#opsAlertDialog').open)return;
+ const hidden=dismissedAlerts();
+ if(action==='restore-alerts')hidden.clear();
+ else{
+  const selected=action==='dismiss-alert'?alertItems.filter(a=>a.key===key):filteredAlerts();
+  if(!selected.length)return;
+  if(action==='dismiss-group'&&!confirm('¿Borrar '+selected.length+' notificaciones de todas las páginas de esta selección? Solo se ocultarán para tu cuenta en este navegador. Las cuentas, visitas y abonos se conservarán.'))return;
+  for(const a of selected)hidden.set(a.key,a.version);
+ }
+ try{localStorage.setItem(alertStorageKey(),JSON.stringify([...hidden]));}
+ catch{window.alert('No se pudo guardar el cambio. Revisa el almacenamiento del navegador.');return;}
+ updateAlertBadge();refreshAlerts();
+}
 const taskTypeName=type=>({visita:'Visita domiciliaria',cobranza:'Cobranza',seguimiento:'Seguimiento'})[type]||'Tarea';
 const taskPriorityName=priority=>({alta:'Alta',media:'Media',baja:'Baja'})[priority]||'Media';
 const taskStatusName=status=>({pending:'Por atender',doing:'En curso',done:'Finalizada'})[status]||'Por atender';
@@ -2220,30 +2267,39 @@ function refreshAlerts(resetScroll=false){
  const dialog=$('#opsAlertDialog');
  if(!dialog?.open)return;
  if(!window.MezaFirebase?.isAuthenticated){closeAlerts();return;}
- alertItems=opsAlertList();
+ const hidden=dismissedAlerts();
+ alertItems=opsAlertList(hidden);
+ $('#restoreAlerts').hidden=!hidden.size;
  $('#opsAlertTotal').textContent=String(alertItems.length);
  $('#opsAlertGps').hidden=!isAdminMode();
  if(!isAdminMode()&&alertKind==='gps')alertKind='all';
  displayAlerts(resetScroll);
 }
-function displayAlerts(resetScroll=true){
+function filteredAlerts(){
  const q=alertText($('#opsAlertSearch').value);
  const number=folioNumber(q);
- const filtered=alertItems.filter(a=>{
+ return alertItems.filter(a=>{
   if(alertKind!=='all'&&a.kind!==alertKind)return false;
   if(!q)return true;
   if(number!==null)return matchesFolio(a.folio,number);
   return alertText(a.title+' '+a.detail).includes(q);
  });
+ }
+function displayAlerts(resetScroll=true){
+ const filtered=filteredAlerts();
+ const clear=$('#clearAlerts');
+ clear.disabled=!filtered.length;
+ clear.textContent=(alertKind==='all'&&!$('#opsAlertSearch').value.trim()?'Borrar todas':'Borrar filtradas')+' ('+filtered.length+')';
  const page=pageSlice(filtered,'alertsPage',alertPageSize);
  const list=$('#opsAlertRows');
  $$('#opsAlertDialog [data-action="filter-alerts"]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.value===alertKind)));
  const rows=page.rows.map(a=>{
   const icon={task:'calendar',gps:'navigation',client:'wallet'}[a.kind];
-  return `<button type="button" class="alert-entry alert-${a.kind}" data-alert-link="true" data-action="${esc(a.action)}" data-id="${esc(a.id)}">
+  return `<div class="alert-line"><button type="button" class="alert-entry alert-${a.kind}" data-alert-link="true" data-action="${esc(a.action)}" data-id="${esc(a.id)}">
    <span class="ops-alert-ico">${ico(icon)}</span>
    <span><strong>${esc(a.headline||a.title)}</strong><small>${esc(a.detail)}</small></span>
-   <span class="alert-cta"><span>${esc(a.label)}</span>${ico('chevron-right','sm')}</span></button>`;
+   <span class="alert-cta"><span>${esc(a.label)}</span>${ico('chevron-right','sm')}</span></button>
+   <button type="button" class="alert-remove" data-action="dismiss-alert" data-id="${esc(a.key)}" title="Borrar notificación" aria-label="Borrar notificación de ${esc(a.title)}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg></button></div>`;
  }).join('');
  const html=rows||(!alertItems.length?empty('No hay notificaciones pendientes'):empty('Sin resultados','Prueba con otro nombre, folio o tipo de aviso.'));
  if(alertMarkup!==html){list.innerHTML=html;alertMarkup=html;}
@@ -2722,6 +2778,7 @@ function handleAction(button){
   case 'open-alerts':openAlerts();break;
   case 'close-alerts':closeAlerts();break;
   case 'filter-alerts':alertKind=value;state.alertsPage=0;displayAlerts();break;
+  case 'dismiss-alert':case 'dismiss-group':case 'restore-alerts':changeAlerts(action,id);break;
   case 'page-alerts':state.alertsPage+=Number(value)||0;displayAlerts();break;
   case 'go-operations':setView('operations');break;
   case 'go-routes':setView('routes');break;
@@ -2842,6 +2899,9 @@ function boot(){
   Object.assign(state,{routeDay:-1,routeNext:false,routeLimit:20,routeFilter:'pending'});
   if(window.MezaFirebase?.isAuthenticated&&['routes','dashboard','operations'].includes(state.view))render();
  },60000);
+ window.addEventListener('storage',event=>{
+  if(window.MezaFirebase?.isAuthenticated&&event.key===alertStorageKey()){updateAlertBadge();refreshAlerts();}
+ });
  $('#opsAlertDialog')?.addEventListener('cancel',e=>{e.preventDefault();closeAlerts();});
  $('#opsAlertDialog')?.addEventListener('click',e=>{if(e.target===e.currentTarget)closeAlerts();});
  $('#globalSearchBtn')?.addEventListener('click',modalSearch);
