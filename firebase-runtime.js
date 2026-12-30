@@ -595,17 +595,72 @@ function registerSale(client,sale){
     scheduleRealtimeRefresh();
   });
 }
-function registerClient(client,transactions){
-  return queueWrite(async()=>{
-    if(currentRole!=='admin')throw new Error('Solo el administrador puede dar de alta clientes.');
-    const folioKey=value=>String(value).trim().normalize('NFC').toLowerCase();
-    const folio=folioKey(client.folio);
-    const knownClients=latestAdminSnapshot
-      ?adminDataFromSnapshot(latestAdminSnapshot,baseline?.meta?.brand,currentUser.uid).clients
-      :baseline?.clients||[];
-    if(knownClients.some(c=>c.id!==client.id&&folioKey(c.folio)===folio)){
-      throw new Error(`El folio ${client.folio} ya está registrado.`);
+const normalizedFolio=value=>String(value??'').trim().normalize('NFC').toLowerCase();
+function requireFolioAdmin(epoch){
+  if(epoch!==sessionEpoch||!isAuthenticated||logoutInProgress||currentRole!=='admin'||currentUser?.uid!==EDGAR_UID)
+    throw Error('Se requiere una sesión de administrador vigente.');
+}
+// Share the existing administrative lock with corrections and card creation.
+async function withFolioLock(epoch,work){
+  requireFolioAdmin(epoch);
+  const key=crypto.randomUUID(),path='users/'+EDGAR_UID+'/settings/correctionLocks';
+  const mine=rootRef(path+'/'+key),release=onDisconnect(mine);
+  await release.remove();
+  let acquired=false;
+  try{
+    requireFolioAdmin(epoch);
+    const claim=await runTransaction(rootRef(path),v=>v===null?{[key]:true}:undefined,{applyLocally:false});
+    if(!claim.committed)throw Error('Hay otra operación en curso. Inténtalo de nuevo.');
+    acquired=true;
+    const users=(await get(rootRef('users'))).val();
+    requireFolioAdmin(epoch);
+    if(!users?.[EDGAR_UID]?.settings?.correctionLocks?.[key])throw Error('Se perdió la reserva. Vuelve a intentarlo.');
+    return await work(users,key);
+  }finally{
+    if(acquired)await set(mine,null);
+    release.cancel().catch(()=>{});
+  }
+}
+function checkAvailableFolio(users,value,exceptOwner,exceptId){
+  const key=normalizedFolio(value);
+  if(!key||String(value).length>40||/[\x00-\x1f\x7f]/.test(value))throw Error('Ingresa un folio válido de hasta 40 caracteres.');
+  for(const [owner,u] of Object.entries(users)){
+    for(const [id,c] of Object.entries(u?.clientes||{})){
+      if(owner===exceptOwner&&id===exceptId)continue;
+      if(normalizedFolio(c?.folio)===key)throw Error('Ese folio ya está registrado.');
     }
+  }
+}
+function changeFolio(id,previous,value,pin){
+  const epoch=sessionEpoch,folio=String(value??'').trim();
+  return queueWrite(async()=>{
+    requireFolioAdmin(epoch);
+    if(!/^[0-9]{4,8}$/.test(pin)||!await verifyAdminPin(pin))throw Error('PIN de administrador incorrecto.');
+    const matches=baseline?.clients?.filter(c=>c.id===id)||[];
+    if(matches.length!==1)throw Error('No se pudo identificar una tarjeta única.');
+    const owner=matches[0].ownerUid;
+    return withFolioLock(epoch,async(users,key)=>{
+      const card=users[owner]?.clientes?.[id];
+      if(!card||card.deleted||String(card.folio??'')!==previous)throw Error('La tarjeta cambió. Vuelve a abrirla.');
+      if(folio===previous)throw Error('Escribe un folio diferente.');
+      checkAvailableFolio(users,folio,owner,id);
+      const at=new Date().toISOString(),actorUid=EDGAR_UID;
+      const entry={id:key,action:'edicion',actorUid,clientId:id,collectorId:card.currentAssignedCollectorUid||owner,at,createdAt:at,
+        previousFolio:previous,newFolio:folio,detail:'Cambio de folio de '+previous+' a '+folio};
+      requireFolioAdmin(epoch);
+      await update(rootRef('users'),{
+        [owner+'/clientes/'+id+'/folio']:folio,
+        [actorUid+'/activity/'+key]:entry
+      });
+      scheduleRealtimeRefresh();
+      return folio;
+    });
+  });
+}
+function registerClient(client,transactions){
+  const epoch=sessionEpoch;
+  return queueWrite(()=>withFolioLock(epoch,async users=>{
+    checkAvailableFolio(users,client.folio,EDGAR_UID,client.id);
     const node={...newClientNode(client,transactions),control360ClientId:client.id,control360CreationId:client.creationId};
     const dest=rootRef(`users/${EDGAR_UID}/clientes/${client.id}`);
     const result=await runTransaction(dest,existing=>existing===null?node:undefined,{applyLocally:false});
@@ -617,7 +672,7 @@ function registerClient(client,transactions){
     }
     await set(rootRef(`users/${client.collectorId||EDGAR_UID}/assignedClients/${client.id}`),EDGAR_UID);
     scheduleRealtimeRefresh();
-  });
+  }));
 }
 async function derivePinHash(pin,salt){
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(pin),'PBKDF2',false,['deriveBits']);
@@ -746,7 +801,7 @@ function friendlyAuthError(error){
 }
 
 
-window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,correctPayment,paymentSnapshot,identicalPayment,registerPayment,registerSale,registerClient,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
+window.MezaFirebase={get isAuthenticated(){return isAuthenticated&&!logoutInProgress;},get pinConfigured(){return pinConfigured;},set pinConfigured(v){pinConfigured=!!v;},get locationSharing(){return locationSharing;},set locationSharing(v){locationSharing=!!v;},get role(){return currentRole;},get uid(){return currentUser?.uid||'';},get ownerUid(){return ownerUid;},queueSync,correctPayment,paymentSnapshot,identicalPayment,registerPayment,registerSale,registerClient,changeFolio,verifyAdminPin,setAdminPin,startLocationShare,stopLocationShare,logout};
 
 window.MezaApp?.setLoginLogo();
 setBusy(true);
