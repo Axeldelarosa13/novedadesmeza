@@ -1186,6 +1186,7 @@ function renderDashboard(){
  return `<div class="reveal">
  ${headline('CENTRO DE CONTROL','Tu operación, en un solo lugar.','Supervisa la cartera, a tus cobradores y la cobranza diaria sin cambiar de pantalla.',
  `${btn('Nuevo abono','plus','new-payment','btn primary')}${isAdminMode()?btn('Ver cobradores','users','go-collectors','btn'):(window.MezaFirebase?.locationSharing?btn('Detener ubicación','map-pin-off','gps-share-toggle','btn danger'):btn('Compartir mi ubicación','map-pin','gps-share-toggle','btn'))}`)}
+ ${dailyShortcuts()}
  <section class="hero">
   <div class="hero-inner"><div class="hero-kicker"><span class="tiny-dot"></span>${esc((brand().name||'Novedades Meza').toUpperCase())} · ${esc(brand().tag||'CONTROL 360')}</div>
    <h2>Todo el movimiento de tu negocio, bajo control.</h2>
@@ -1226,6 +1227,7 @@ function renderCollectors(){
  const ranked=[...data.collectors].sort((a,b)=>periodCollected(b.id,state.collectorPeriod)-periodCollected(a.id,state.collectorPeriod));
  return `<div class="reveal">${headline('SUPERVISIÓN DE EQUIPO','Mis cobradores','Administra perfiles, revisa resultados, consulta sus movimientos y supervisa sus señales GPS.',
  `${btn('Ver mapa GPS','map-pin','go-gps','btn')}${btn('Asignar clientes','users','bulk-reassign-clients','btn')}${btn('Registrar visita','plus','new-visit','btn')}`)}
+ ${dailyShortcuts()}
  <div class="kpi-row">${kpi('Cobradores registrados',asInt(data.collectors.length),'Perfiles disponibles','users')}${kpi('Con ubicación reciente',`${live} de ${data.collectors.length}`,(window.MezaFirebase?.isAuthenticated?'Señales autorizadas':'Señales reportadas'),'navigation')}${kpi(`Cobranza · ${periodLabel(state.collectorPeriod)}`,fmt(total),'Pagos y enganches del periodo','coins')}${kpi('Cartera asignada',asInt(data.clients.filter(c=>!c.archived).length),'Clientes sin archivar','clipboard-list')}</div>
  <section class="card card-pad" style="margin-bottom:17px">
   <div class="toolbar collector-toolbar">
@@ -1495,13 +1497,35 @@ function focusMap(id){
  }
 }
 
+function dailyShortcuts(inCash=false){
+ if(!isAdminMode())return '';
+ const buttons=Array.from({length:7},(_,i)=>{
+  const date=dayOffset(-i);
+  const day=new Date(date+'T12:00:00').toLocaleDateString('es-MX',{weekday:'short',day:'numeric'});
+  const label=i===0?'Hoy':i===1?'Ayer · '+day:day;
+  const active=inCash&&state.cashDate===date;
+  return `<button type="button" class="btn${active?' primary':''}" data-action="open-daily-cut" data-value="${date}" aria-pressed="${active}" style="flex:1 0 auto">${esc(label)}</button>`;
+ }).join('');
+ return `<section class="card card-pad" style="margin-bottom:17px">
+ <div class="toolbar" style="margin-bottom:10px"><strong>${inCash?'Últimos 7 días':'Cobranza por día'}</strong>
+ ${inCash?'':'<label class="input-label">Consultar otra fecha <input class="field" type="date" id="dailyCutDate" max="'+today()+'"></label>'}</div>
+ <div style="display:flex;gap:7px;flex-wrap:wrap">${buttons}</div></section>`;
+}
+function openDailyCut(date){
+ if(!isAdminMode()||!/^\d{4}-\d{2}-\d{2}$/.test(date)||date>today()||isoDate(new Date(date+'T12:00:00'))!==date)return;
+ if(state.view!=='cash')state.cashCollector='all';
+ state.cashDate=date;
+ state.cashPage=0;
+ setView('cash');
+}
 function renderCash(){
  const tx=txOn(state.cashDate,state.cashCollector);
  const amount=tx.reduce((s,t)=>s+t.amount,0),cash=tx.filter(t=>t.method==='efectivo').reduce((s,t)=>s+t.amount,0),transfer=amount-cash;
  const collectors=data.collectors.map(c=>({...c,tx:txOn(state.cashDate,c.id)})).filter(c=>state.cashCollector==='all'||c.id===state.cashCollector);
  const per=collectors.map(c=>({...c,amount:c.tx.reduce((s,t)=>s+t.amount,0)}));
  return `<div class="reveal">${headline('COBRANZA Y CAJA','Cortes de cobranza','El dinero recibido queda en el corte aunque una tarjeta se liquide y después se archive.',`${btn('Registrar abono','plus','new-payment','btn primary')}${btn('Exportar corte CSV','download','export-cash','btn')}`)}
-  <div class="toolbar"><label class="input-label">Fecha <input type="date" class="field" id="cashDate" value="${state.cashDate}"></label><label class="input-label">Cobrador <select class="select" id="cashCollector"><option value="all">Todo el equipo</option>${data.collectors.map(c=>`<option value="${c.id}" ${state.cashCollector===c.id?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label><button class="btn" data-action="cash-today">${ico('calendar','sm')} Hoy</button></div>
+ ${dailyShortcuts(true)}
+  <div class="toolbar"><label class="input-label">Fecha <input type="date" class="field" id="cashDate" value="${state.cashDate}"></label><label class="input-label">Cobrador <select class="select" id="cashCollector"><option value="all">Todo el equipo</option>${data.collectors.map(c=>`<option value="${c.id}" ${state.cashCollector===c.id?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label></div>
   <section class="hero" style="min-height:185px;grid-template-columns:1fr .65fr"><div class="hero-inner"><div class="hero-kicker">CORTE DE CAJA · ${esc(humanDate(state.cashDate))}</div><h2 style="font-size:clamp(30px,3.8vw,44px);margin-top:13px">${fmt(amount)}</h2><p>Incluye ${tx.length} pagos y enganches registrados ese día, aun en clientes archivados.</p></div><div class="hero-side"><div class="hero-lbl">Distribución de pagos</div><div class="hero-foot" style="margin-top:13px;font-size:14px">Efectivo <strong style="color:#fff">${fmt(cash)}</strong></div><div class="hero-foot" style="margin-top:9px;font-size:14px">Transferencia <strong style="color:#fff">${fmt(transfer)}</strong></div></div></section>
   <div class="kpi-row">${kpi('Total recibido',fmt(amount),'Movimientos del día','coins')}${kpi('Efectivo',fmt(cash),'Cobros en efectivo','wallet')}${kpi('Transferencias',fmt(transfer),'Transferencias recibidas','credit-card')}${kpi('Operaciones',tx.length,'Pagos y enganches','receipt')}</div>
   <div class="overview-grid"><section class="card card-pad">${subtitleCard('Corte por cobrador','Desglose del día seleccionado.')}${per.map(c=>`<div class="cash-collector-line">${avatar(c,c.color)}<div><strong>${esc(c.name)}</strong><small>${c.tx.length} movimientos · ${esc(routeLabel(c))}</small></div><strong>${fmt(c.amount)}</strong></div>`).join('')}</section>
@@ -1553,6 +1577,7 @@ function renderReports(){
  const byCollector=data.collectors.map(c=>({name:c.name,id:c.id,color:c.color,total:reportTx.filter(t=>t.collectorId===c.id).reduce((s,t)=>s+t.amount,0),count:reportTx.filter(t=>t.collectorId===c.id).length})).sort((a,b)=>b.total-a.total);
  const cash=reportTx.filter(t=>t.method==='efectivo').reduce((s,t)=>s+t.amount,0);
  return `<div class="reveal">${headline('ANÁLISIS DEL NEGOCIO','Reportes y estadísticas',window.MezaFirebase?.isAuthenticated?'Analiza el rendimiento del equipo, los pagos y la cartera sincronizada.':'Analiza el rendimiento del equipo, los pagos y la cartera sincronizada.',`${btn('Exportar reporte CSV','download','export-report','btn primary')}`)}
+ ${dailyShortcuts()}
  <div class="toolbar"><div class="segment">${selectedButton('7',String(days),'report-days','7 días')}${selectedButton('14',String(days),'report-days','14 días')}${selectedButton('30',String(days),'report-days','30 días')}</div><span class="muted small">Del ${shortDate(dates[0])} al ${shortDate(dates[dates.length-1])}</span></div>
  <div class="kpi-row">${kpi('Recaudación del periodo',fmt(total),'Pagos y enganches','coins')}${kpi('Operaciones',reportTx.length,'Transacciones financieras','receipt')}${kpi('Promedio por día',fmt(avg),'Media del periodo','chart-column')}${kpi('Cartera pendiente',fmt(totalPending()),'Saldo actual activo','wallet')}</div>
  <div class="overview-grid"><section class="card card-pad">${subtitleCard('Evolución de la recaudación','Últimos '+days+' días de operación.')}${barChart(days)}</section>
@@ -2839,7 +2864,7 @@ function handleAction(button){
   case 'gps-filter':state.gpsFilter=value;state.gpsFocus=null;render();break;
   case 'activity-filter':state.activityType=value;state.activityPage=0;updateSegment(action,value,updateActivityRows);break;
   case 'report-days':state.reportDays=Math.max(7,Math.min(30,Number(value)||7));render();break;
-  case 'cash-today':state.cashDate=today();state.cashPage=0;render();break;
+  case 'open-daily-cut':openDailyCut(value);break;
   case 'export-cash':if(!isAdminMode())return toast('Solo el administrador puede consultar los cortes globales.','error');exportTransactions(txOn(state.cashDate,state.cashCollector),`Meza_Corte_${state.cashDate}.csv`);break;
   case 'export-activity':if(!isAdminMode())return toast('Solo el administrador puede exportar la bitácora global.','error');exportActivities();break;
   case 'export-collector':if(!isAdminMode())return toast('Solo el administrador puede exportar expedientes.','error');exportCollectorReport(id);break;
@@ -2944,7 +2969,8 @@ function boot(){
   if(event.target.id==='collectorSort'){state.collectorSort=event.target.value;updateCollectorCards();}
   if(event.target.id==='activityFrom'){state.activityFrom=event.target.value;state.activityPage=0;updateActivityRows();}
   if(event.target.id==='activityTo'){state.activityTo=event.target.value;state.activityPage=0;updateActivityRows();}
-  if(event.target.id==='cashDate'){state.cashDate=event.target.value;state.cashPage=0;render();}
+  if(event.target.id==='dailyCutDate'){openDailyCut(event.target.value);return;}
+  if(event.target.id==='cashDate'){if(!event.target.value){event.target.value=state.cashDate;return;}state.cashDate=event.target.value;state.cashPage=0;render();}
   if(event.target.id==='cashCollector'){state.cashCollector=event.target.value;state.cashPage=0;render();}
   if(event.target.id==='paymentClient')syncPaymentCollector();
   if(event.target.id==='paymentType')updatePaymentType(event.target.value);
